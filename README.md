@@ -9,6 +9,8 @@ uv sync --extra dev
 uv run md2audio input.md -o input.mp3
 ```
 
+Agents can use the [installation skill](skills/install-md2audio/SKILL.md) to set up and verify the selected backend.
+
 Install the command with uv. Do not pass `--constraints` or `--with edge-tts==...`:
 an exact receipt pin is kept by `uv tool upgrade` and blocks later stable releases.
 
