@@ -137,3 +137,55 @@ def test_overload_retry_partial_resume_and_ordered_publication(tmp_path, monkeyp
             assert not any("synthetic-token" in str(entry) for entry in receipts)
 
     asyncio.run(run())
+
+
+def test_reference_speaker_keeps_exact_icl_text_and_checks_revision(tmp_path, monkeypatch):
+    import base64
+    from types import SimpleNamespace
+
+    from md2audio_reference import load_speaker_bindings, speaker_requests
+    from md2audio_speech import digest_bytes
+
+    monkeypatch.setenv("MD2AUDIO_TEST_TOKEN", "synthetic-token")
+    clip = wav_bytes(frames=3 * 24000)
+    (tmp_path / "ref.wav").write_bytes(clip)
+    speaker_file = tmp_path / "speakers.toml"
+    speaker_file.write_text(
+        'target_language = "zh"\nauthorization_ref = "synthetic-approval"\n'
+        '[speakers.One]\nprovider = "local_hq"\n'
+        '[speakers.One.reference]\naudio_path = "ref.wav"\n'
+        f'sha256 = "{digest_bytes(clip)}"\nmode = "icl"\ntext = " Exact original. "\n'
+    )
+
+    async def run():
+        served_revision = "unexpected"
+        count = 0
+
+        async def handle(request):
+            nonlocal count
+            count += 1
+            assert await request.json() == {
+                "model": "mock-model", "input": " 原样文本。 ", "language": "Chinese",
+                "task_type": "Base", "ref_text": " Exact original. ",
+                "ref_audio": "data:audio/wav;base64," + base64.b64encode(clip).decode(),
+                "response_format": "wav", "x_vector_only_mode": False,
+            }
+            return web.Response(body=wav_bytes(), content_type="audio/wav",
+                                headers={"X-Model-Revision": served_revision})
+
+        async with speech_server(handle) as url:
+            provider = provider_config(tmp_path / "providers.toml", url, "qwen3-tts-base")
+            bindings = load_speaker_bindings(speaker_file)
+            turn = SimpleNamespace(speaker="One", text=" 原样文本。 ")
+            request, = speaker_requests([turn], bindings, {"local_hq": provider}, 1,
+                                        tmp_path, tmp_path, require_ffmpeg())
+            cache = tmp_path / "cache"
+            with pytest.raises(SpeechError, match="unexpected model revision"):
+                await synthesize_requests({request.key: request}, tmp_path, cache)
+            assert count == 1 and list(cache.iterdir()) == []
+            served_revision = "mock-1"
+            assert request.key in await synthesize_requests({request.key: request}, tmp_path, cache)
+            assert count == 2
+            assert request.identity["reference"]["authorization_ref"] == "synthetic-approval"
+
+    asyncio.run(run())

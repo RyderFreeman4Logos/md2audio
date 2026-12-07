@@ -876,36 +876,45 @@ def _local_model_for_input(args, text: str) -> Path:
 # ---------------------------------------------------------------------------
 
 def _external_preset(args) -> None:
-    from md2audio_speech import load_provider_speakers, load_providers, render_presets
+    from md2audio_reference import SpeakerBindings, VoiceBinding, load_speaker_bindings, speaker_requests
+    from md2audio_speech import load_providers, render_dialogue
 
     providers = load_providers(args.provider_config)
     if args.multi_speaker:
-        bindings = load_provider_speakers(args.speaker_config)
+        bindings = load_speaker_bindings(args.speaker_config)
         out, turns = _resolve_dialogue(args)
-        if all(provider == "edge" for provider, _ in bindings.values()):
-            # Use the existing Edge-only path and its fast MP3 assembly.
-            selected = {turn.speaker: bindings[turn.speaker][1] for turn in turns
-                        if turn.speaker in bindings}
-            voices = fetch_voices()
-            voice_map = resolve_config_voice_map([turn.speaker for turn in turns], selected, voices)
-            bounds = synthesize_dialogue(turns, voice_map, args.speed, out, use_cache=not args.no_cache)
-            _external_extras(args, out, bounds)
-            return
-        edge = {turn.speaker: bindings[turn.speaker][1] for turn in turns
-                if turn.speaker in bindings and bindings[turn.speaker][0] == "edge"}
-        if edge:
-            resolve_config_voice_map(list(edge), edge, fetch_voices())
+        root = args.speaker_config.parent
     else:
         out, text = _resolve(args)
         turns = [DialogueTurn("voice", text)]
-        bindings = {"voice": (args.provider, args.voice)}
+        bindings = SpeakerBindings({"voice": VoiceBinding(args.provider, args.voice)}, None, None)
+        root = args.input.parent
 
-    def render_edge(turn, voice, output):
-        return synthesize_dialogue([turn], {turn.speaker: voice}, args.speed, output,
-                                   use_cache=not args.no_cache)
+    speakers = list(dict.fromkeys(turn.speaker for turn in turns))
+    if any(speaker not in bindings.voices for speaker in speakers):
+        raise ValueError("Speaker config is missing a dialogue speaker")
+    edge = {speaker: bindings.voices[speaker].voice for speaker in speakers
+            if bindings.voices[speaker].provider == "edge"}
+    if edge:
+        try:
+            voices = fetch_voices()
+        except Exception:
+            warnings.warn("Could not fetch the Edge voice list; proceeding with speaker config",
+                          UserWarning, stacklevel=2)
+            voices = None
+        resolve_config_voice_map(list(edge), edge, voices)
+    if len(edge) == len(speakers):
+        bounds = synthesize_dialogue(turns, edge, args.speed, out, use_cache=not args.no_cache)
+    else:
+        def render_edge(turn, voice, output):
+            return synthesize_dialogue([turn], {turn.speaker: voice}, args.speed, output,
+                                       use_cache=not args.no_cache)
 
-    bounds = render_presets(turns, bindings, providers, args.speed, out, use_cache=not args.no_cache,
-                            render_edge=render_edge)
+        def prepare(work, ffmpeg):
+            return speaker_requests(turns, bindings, providers, args.speed, root, work, ffmpeg)
+
+        bounds = render_dialogue(turns, edge, out, use_cache=not args.no_cache,
+                                 render_edge=render_edge, prepare=prepare)
     _external_extras(args, out, bounds)
 
 

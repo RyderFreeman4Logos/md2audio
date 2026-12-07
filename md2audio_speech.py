@@ -51,6 +51,7 @@ class Provider:
     timeout_seconds: float
     connect_timeout_seconds: float
     max_input_chars: int
+    authorization_scope: str | None
 
 
 def load_providers(path: Path) -> dict[str, Provider]:
@@ -70,7 +71,7 @@ def load_providers(path: Path) -> dict[str, Provider]:
         fields = {
             "type", "base_url", "model", "model_revision", "bearer_token_env", "profile",
             "sample_rate", "timeout_seconds", "connect_timeout_seconds", "max_input_chars",
-            "response_format",
+            "response_format", "authorization_scope",
         }
         if (not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or name == "edge" or
                 not isinstance(entry, dict) or set(entry) - fields or
@@ -89,6 +90,12 @@ def load_providers(path: Path) -> dict[str, Provider]:
                  not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token_env))) or
                 (profile == "qwen3-tts-base" and token_env is None)):
             raise SpeechError(f"Provider {name} has an unsupported profile or invalid bearer_token_env")
+        scope = entry.get("authorization_scope")
+        if scope is not None and (
+            profile != "qwen3-tts-base" or not isinstance(scope, str) or
+            not scope or len(scope) > 256 or scope != scope.strip() or not scope.isprintable()
+        ):
+            raise SpeechError(f"Provider {name} has an invalid reference authorization_scope")
         raw_url = entry["base_url"]
         try:
             url = urlsplit(raw_url)
@@ -100,17 +107,18 @@ def load_providers(path: Path) -> dict[str, Provider]:
         except ValueError:
             raise SpeechError(f"Provider {name} needs an HTTP(S) base_url with an optional /v1 path") from None
         rate = entry.get("sample_rate", 24000)
-        limit = entry.get("max_input_chars", 4000)
+        max_chars = 500 if profile == "qwen3-tts-base" else 100_000
+        limit = entry.get("max_input_chars", min(4000, max_chars))
         timeout = entry.get("timeout_seconds", 86400)
         connect = entry.get("connect_timeout_seconds", 10)
         if (type(rate) is not int or rate not in MP3_RATES or
                 (profile == "qwen3-tts-base" and rate != 24000) or
-                type(limit) is not int or not 1 <= limit <= 100_000 or
+                type(limit) is not int or not 1 <= limit <= max_chars or
                 any(type(value) not in (int, float) or not 0 < value <= 86400 for value in (timeout, connect))):
             raise SpeechError(f"Provider {name} has invalid audio, input or deadline limits")
         providers[name] = Provider(
             name, f"{url.scheme}://{url.netloc.lower()}/v1/audio/speech",
-            entry["model"], entry["model_revision"], token_env, profile, rate, timeout, connect, limit,
+            entry["model"], entry["model_revision"], token_env, profile, rate, timeout, connect, limit, scope,
         )
     return providers
 
@@ -303,6 +311,11 @@ async def _fetch(session: aiohttp.ClientSession, request: SpeechRequest, token: 
                 elif response.status != 200:
                     raise SpeechError(f"Provider {provider.name} rejected speech (HTTP {response.status})")
                 else:
+                    revisions = response.headers.getall("X-Model-Revision", ())
+                    if provider.profile == "qwen3-tts-base" and any(
+                        value != provider.model_revision for value in revisions
+                    ):
+                        raise SpeechError(f"Provider {provider.name} returned an unexpected model revision")
                     if any(value.strip().casefold() == "true"
                            for value in response.headers.getall("x-audio-truncated", ())):
                         raise SpeechError(f"Provider {provider.name} reported truncated audio")
@@ -438,50 +451,15 @@ def assemble_audio(items: list[tuple[str, Audio, list[dict] | None]], output: Pa
     return boundaries
 
 
-def load_provider_speakers(path: Path) -> dict[str, tuple[str, str]]:
-    try:
-        with path.open("rb") as file:
-            document = tomllib.load(file)
-    except (OSError, ValueError):
-        raise SpeechError("Cannot read speaker config as TOML") from None
-    entries = document.get("speakers")
-    if (set(document) - {"schema_version", "speakers"} or document.get("schema_version", 2) != 2
-            or not isinstance(entries, dict) or not entries):
-        raise SpeechError("Speaker config requires [speakers.NAME] tables")
-    result = {}
-    for name, entry in entries.items():
-        if (not name.strip() or name.strip() in result or not isinstance(entry, dict)
-                or set(entry) - {"provider", "voice"}):
-            raise SpeechError("Invalid or duplicate provider-qualified speaker entry")
-        provider = entry.get("provider", "edge")
-        voice = entry.get("voice")
-        if not isinstance(provider, str):
-            raise SpeechError("Speaker provider must name a configured provider or edge")
-        checked_text(voice, 256, "Speaker voice")
-        result[name.strip()] = (provider, voice.strip())
-    return result
-
-
-def render_presets(turns, bindings, providers, speed, output, *, use_cache, render_edge) -> list[dict]:
+def render_dialogue(turns, edge_voices, output, *, use_cache, render_edge, prepare) -> list[dict]:
     ffmpeg = require_ffmpeg()
-    requests = {}
-    order = []
-    for turn in turns:
-        if turn.speaker not in bindings:
-            raise SpeechError("Speaker config is missing a dialogue speaker")
-        name, voice = bindings[turn.speaker]
-        if name == "edge":
-            order.append(None)
-        else:
-            if name not in providers:
-                raise SpeechError("Speaker config refers to an unconfigured provider")
-            request = preset_request(providers[name], turn.text, voice, speed)
-            order.append(request.key)
-            requests[request.key] = request
     output.parent.mkdir(parents=True, exist_ok=True)
     cache = cache_directory() if use_cache else None
     with tempfile.TemporaryDirectory(prefix=".speech-", dir=output.parent) as directory:
         work = Path(directory)
+        ordered = prepare(work, ffmpeg)
+        requests = {request.key: request for request in ordered if request is not None}
+        order = [request.key if request is not None else None for request in ordered]
 
         def edge_audio():
             result = {}
@@ -490,7 +468,7 @@ def render_presets(turns, bindings, providers, speed, output, *, use_cache, rend
                     continue
                 mp3 = work / f"edge-{index}.mp3"
                 wav = mp3.with_suffix(".wav")
-                exact = render_edge(turn, bindings[turn.speaker][1], mp3)
+                exact = render_edge(turn, edge_voices[turn.speaker], mp3)
                 convert_audio(ffmpeg, ["-i", str(mp3), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(wav)])
                 result[index] = (verify_wav(wav, 24000), exact)
             return result
