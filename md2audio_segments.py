@@ -226,15 +226,17 @@ def preview_plan(plan: Plan, *, use_cache: bool) -> dict:
 
 
 def capabilities() -> dict:
-    from md2audio_verification import MODEL, POLICY, REPORT_SCHEMA
+    from md2audio_edge import MODE
+    from md2audio_verification import EDGE_POLICY, MODEL, POLICY, REPORT_SCHEMA
     from md2audio_verified_plan import EXIT_CODES, MAX_RETRIES
 
     return {
         "schema": "md2audio.capabilities.v1",
         "segment_plan_schema": SCHEMA,
         "verification": {
-            "modes": ["segment-plan"], "profile": "free-tier-only", "strict": True,
+            "modes": ["segment-plan", MODE], "profile": "free-tier-only", "strict": True,
             "provider": "groq", "model": MODEL, "policy": POLICY, "report_schema": REPORT_SCHEMA,
+            "mode_policies": {"segment-plan": POLICY, MODE: EDGE_POLICY},
             "config_schema_version": 1, "default_api_key_env": "GROQ_API_KEY",
             "required_flags": ["--verify", "--free-tier-only", "--verification-config", "--verification-report"],
             "offline_flag": "--verify-offline", "validation_command": "verify-report",

@@ -32,6 +32,7 @@ __all__ = [
 MODEL = "whisper-large-v3"
 ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
 POLICY = "md2audio.lexical.v1"
+EDGE_POLICY = "md2audio.lexical.edge.v1"
 REPORT_SCHEMA = "md2audio.verification-report.v1"
 MAX_UPLOAD = 25_000_000
 MAX_RESPONSE = 1_000_000
@@ -48,6 +49,26 @@ OPTIONS = {"model": MODEL, "response_format": "verbose_json", "temperature": "0"
 _HAN = r"[\u3400-\u9fff\U00020000-\U000323af]"
 _WIDTH = str.maketrans({chr(i): chr(i - 0xFEE0) for i in range(0xFF01, 0xFF5F)}
                        | {"’": "'", "‘": "'"})
+# Exclude collapsed distinctions such as 發/髮, 後/后, and 臺/檯/颱.
+_MANDARIN_VARIANTS = str.maketrans(
+    "碼頭語說劑體應該時間嗎這個藥點負無開關讀聽寫現實數據組織經濟檢測聲驗證",
+    "码头语说剂体应该时间吗这个药点负无开关读听写现实数据组织经济检测声验证",
+)
+_DIGITS = "零一二三四五六七八九"
+_MEASURE = re.compile(
+    rf"(?<![A-Za-z0-9{_DIGITS}〇兩两十百千萬万億亿点正负.，,+−%/:%-])"
+    rf"(?P<number>[1-9]?[0-9]"
+    rf"(?:\.[0-9]{{1,3}})?|(?:[一二三四五六七八九]?十[一二三四五六七八九]?|[{_DIGITS}])"
+    rf"(?:点[{_DIGITS}]{{1,3}})?)"
+    r" *(?P<unit>毫克|公克|公斤|毫升|公升|公里|公分)(?![A-Za-z0-9])"
+)
+_CRITICAL = {
+    "number_or_unit": re.compile(r"[+\-−]?(?:[0-9]+(?:[.,][0-9]+)*|[零〇一二兩两三四五六七八九十百千萬万億亿点]+)"
+                                 r"(?: *(?:毫克|公克|公斤|毫升|公升|公里|公分|[a-zA-Zµμ%°]+))?"),
+    "negation_or_modality": re.compile(r"不|無|无|沒|没|未|勿|禁止|必須|必须|應|应|可以"
+                                       r"|\b(?:no|not|never|must|may|should|cannot|without)\b|n't\b",
+                                       re.IGNORECASE),
+}
 
 
 class VerificationDeferred(SpeechError):
@@ -136,9 +157,26 @@ def _edits(expected, heard) -> dict:
             "counts": counts, "spans": spans[::-1]}
 
 
-def compare_text(expected: str, heard: str, language: str) -> dict:
+def _mandarin_measure(match: re.Match) -> str:
+    number = match["number"]
+    if number.isascii():
+        return number + match["unit"]
+    integer, dot, fraction = number.partition("点")
+    if "十" in integer:
+        tens, ones = integer.split("十")
+        value = 10 * (_DIGITS.index(tens) if tens else 1) + (_DIGITS.index(ones) if ones else 0)
+    else:
+        value = _DIGITS.index(integer)
+    return str(value) + ("." + "".join(str(_DIGITS.index(char)) for char in fraction) if dot else "") + match["unit"]
+
+
+def compare_text(expected: str, heard: str, language: str, *, locale: str | None = None) -> dict:
     """Compare exact input and independent ASR text under the versioned lexical policy."""
     normalized, recognized = _normalize(expected), _normalize(heard)
+    base_match = normalized == recognized
+    if locale in ("zh-CN", "zh-TW"):
+        lexical = normalized.translate(_MANDARIN_VARIANTS), recognized.translate(_MANDARIN_VARIANTS)
+        normalized, recognized = (_MEASURE.sub(_mandarin_measure, text) for text in lexical)
     # Most podcast chunks agree. Avoid quadratic alignment for equal evidence.
     def metric(left, right):
         if left != right:
@@ -151,8 +189,13 @@ def compare_text(expected: str, heard: str, language: str) -> dict:
     raw_spans = [{"op": op, "expected": [a, b], "heard": [c, d]}
                  for op, a, b, c, d in SequenceMatcher(None, expected, heard, autojunk=False).get_opcodes()
                  if op != "equal"]
-    return {"match": bool(normalized) and normalized == recognized, "raw_spans": raw_spans,
-            "expected_normalized": normalized, "heard_normalized": recognized, "cer": chars, "wer": words}
+    result = {"match": bool(normalized) and normalized == recognized, "raw_spans": raw_spans,
+              "expected_normalized": normalized, "heard_normalized": recognized, "cer": chars, "wer": words}
+    if locale is not None:
+        result["match_kind"] = ("normalized_exact" if base_match else "mandarin_equivalence") if result["match"] else None
+        result["critical_differences"] = [name for name, pattern in _CRITICAL.items()
+                                          if pattern.findall(normalized) != pattern.findall(recognized)]
+    return result
 
 
 def _validate_response(data: object, seconds: float) -> dict:
