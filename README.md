@@ -486,6 +486,8 @@ and timing against decoded audio. Missing events, repeated or wrong
 coverage, and invalid timing reject the candidate before upload. A legacy
 client can report an unavailable boundary type. Every selected candidate
 must pass independent ASR.
+Adjacent sentence timings can overlap by up to 50 ms. The verifier still
+requires strictly increasing starts and ends within the decoded audio.
 
 For verified `zh-TW-YunJheNeural`, install the OpenCC CLI on PATH.
 md2audio applies `s2t.json` after input processing and checks the script

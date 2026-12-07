@@ -183,11 +183,17 @@ def boundary_evidence(request: SpeechRequest, events: list[dict], frames: int | 
     kinds = list(dict.fromkeys(event["type"] for event in events))
     expected = _coverage_text(request.fields["input"])
     reported = _coverage_text("".join(event["text"] for event in events))
+    prior_offset = -1
     prior_end = 0
     timing_ok = frames is not None
     for event in events:
-        timing_ok &= event["offset"] >= prior_end and event["duration"] > 0
-        prior_end = event["offset"] + event["duration"]
+        offset = event["offset"]
+        end = offset + event["duration"]
+        # Live Edge preset streams can overlap adjacent sentence timings by 50 ms.
+        overlap = 500_000 if event["type"] == "SentenceBoundary" else 0
+        timing_ok &= (offset > prior_offset and end > prior_end
+                      and offset + overlap >= prior_end and event["duration"] > 0)
+        prior_offset, prior_end = offset, end
     if frames is not None:
         timing_ok &= prior_end * RATE <= frames * 10_000_000
     if checksum == EMPTY_AUDIO_SHA256 and frames is None:

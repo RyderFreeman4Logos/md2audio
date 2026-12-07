@@ -32,6 +32,22 @@ def boundaries(text, offset=0, duration=2_000_000, kind="SentenceBoundary"):
     return [{"type": kind, "offset": offset, "duration": duration, "text": text}]
 
 
+@pytest.mark.parametrize(("offset", "status"), [
+    (29_875_000, "complete"),
+    (29_874_999, "invalid_timing"),
+    (1_000_000, "invalid_timing"),
+])
+def test_edge_sentence_boundaries_allow_the_observed_50ms_overlap(offset, status):
+    first = "這是一段合成語音測試。"
+    second = "今天有兩個簡短的句子。"
+    voice = "zh-TW-HsiaoChenNeural"
+    plan = edge.prepare_edge([DialogueTurn("A", first + second)], {"A": voice}, 1.0, "0" * 64)
+    events = boundaries(first, offset=1_000_000, duration=29_375_000)
+    events += boundaries(second, offset=offset, duration=28_625_000)
+    evidence = edge.boundary_evidence(plan.requests[0], events, 141_696, digest_bytes(b"fixture"))
+    assert evidence["status"] == status
+
+
 def setup_edge(tmp_path, monkeypatch, raw, selectors, fake):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("SYNTHETIC_ASR_KEY", "literal-fake")
