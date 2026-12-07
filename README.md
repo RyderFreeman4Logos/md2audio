@@ -392,3 +392,141 @@ succeeds. The client retries explicit HTTP 429/503 responses up to three total
 attempts within the deadline and honors `Retry-After`. Rerun to resume after a
 transport error with an unknown server outcome. External SRT cues use measured
 segment durations. They do not provide provider word timestamps.
+
+### Verify synthesized segment plans with Groq ASR
+
+Use strict verification to check synthesized Qwen Base segments before
+publishing an MP3. Obtain permission to send the generated speech, including
+cloned voices, to Groq. The verifier sends one generated WAV per request to
+[Groq speech-to-text](https://console.groq.com/docs/speech-to-text). It uses
+`whisper-large-v3` transcription, the plan's ISO 639-1 target language (`zh`
+or `en`), and `verbose_json` segment timestamps. It sends no expected text,
+glossary, prompt, or reference clip. Groq ASR is independent of the configured
+TTS service. The ASR model ID is recorded, and the server revision is
+recorded when supplied. Review [Groq's data controls](https://console.groq.com/docs/your-data)
+before use. Keep reports and caches private because they include transcripts
+and can identify speakers or reveal episode content.
+
+Before setting `free_account_confirmed = true`, confirm that the credential
+belongs to an actual Free Plan organization or has external controls that
+prevent charges. Verify its current organization quotas in the Groq console,
+then set the local caps at or below those quotas, with headroom for other
+clients. The program cannot infer billing status from a key or from
+response headers. These example caps are operator inputs.
+
+```toml
+schema_version = 1
+free_account_confirmed = true
+authorization_namespace = "approved-podcast-groq"
+api_key_env = "GROQ_API_KEY"
+requests_per_minute = 10
+requests_per_day = 500
+audio_seconds_per_hour = 3600
+audio_seconds_per_day = 14400
+max_upload_bytes = 25000000
+```
+
+The optional `api_key_env` names an environment variable and defaults to
+`GROQ_API_KEY`. Supply the value to the opted-in process through its
+environment. Use a separate variable for TTS. Config files contain no
+credentials, and md2audio does not load environment files.
+
+```sh
+md2audio synth --segment-plan PLAN.json --provider-config providers.toml \
+  --verify --free-tier-only --verification-config verification.toml \
+  --verification-report private/report.json -o verified.mp3
+```
+
+The verifier shares a quota ledger across local jobs in
+`${XDG_CACHE_HOME:-$HOME/.cache}/md2audio/verification-v1`. Keep this location
+stable across restarts. Before each upload it reserves one request and the
+full WAV duration rounded up, with a 10-second floor. The free upload cap is
+25 MB. Local windows roll over 60 seconds, one hour, or 24 hours according
+to the limit. The program defers on a 429 or exhausted provider request
+quota, honoring `Retry-After` and recognized request reset times. An unknown
+reset or an upload interrupted before its outcome is recorded holds new
+uploads for 24 hours. Generic request and token headers cannot establish
+remaining organization audio seconds. The ledger accounts for this
+installation only. It records attempted requests, measured WAV seconds,
+reserved seconds, and provider-reported duration when present. Actual
+charges are unknown. The verifier uses one configured provider and credential.
+See [Groq rate limits](https://console.groq.com/docs/rate-limits).
+
+Strict verification compares against the exact text sent to TTS. The v1
+policy applies canonical Unicode normalization, fullwidth ASCII folding,
+whitespace and selected punctuation normalization, and conventional casing
+for capitalized words of at least three letters. It preserves numeric values,
+decimal points, signs, unit symbols, question marks, and negation. It records
+raw and normalized differences, character edit distance, English word edit
+distance, and available ASR timing diagnostics. Chinese WER is unavailable
+in v1. Script conversion, spoken-number/date/unit equivalence and homophones
+remain unresolved when they differ. Short clips, names, and code switching
+can produce Whisper errors. An ASR-consistent result is evidence of lexical
+agreement with Whisper.
+
+Only a segment with a mismatch is regenerated. Each attempt uses the same
+text, reference, TTS mode, and model revision. The default is two extra
+synthesis candidates, adjustable with `--max-verification-retries 0..8`.
+The strongest lexical candidate is retained for review. This release uses
+single-segment requests and one ASR model. It supports strict MP3 output.
+Generate subtitles or video in a separate step if needed.
+
+#### Resume and validate from another application
+
+Read `capabilities --json` for `verification.report_schema`, supported
+modes, and exit codes. A verification run emits a short JSON status to
+stdout after writing a private `md2audio.verification-report.v1` file.
+Argument or preflight errors can exit before producing a new report.
+
+| Exit | Report status | Caller action |
+| --- | --- | --- |
+| 0 | `verified_asr_consistent` | Validate the report and MP3, then accept the artifact. |
+| 3 | `unresolved` | Stop for review. The report records the best candidate and diffs. |
+| 4 | `deferred` | Preserve the inputs, caches and report. Retry after `resume_after_unix` when present. |
+| 1 | `failed` | Inspect the report reason or stderr. |
+| 2 | Argument error | Fix the command. |
+
+Rerun the same command and retain the same report and output paths. Native
+WAVs and successful ASR evidence are reused. The ordered plan and saved
+attempts determine the remaining work. Use `--verify-offline` to replay
+evidence with zero TTS and ASR requests. With `--no-cache`, candidate and
+ASR caches are bypassed, while the quota ledger and requested report remain.
+Cancellation preserves already written cache entries and quota reservations.
+
+The verifier publishes an MP3 only after all IDs pass, in plan order, and
+the encoded file decodes to the selected duration. An existing MP3 is
+never replaced by a verified run. Use a fresh destination for changed
+speech. If the process dies after MP3 publication and before the report
+write, `--verify-offline` rebuilds from cached evidence and attaches the
+report only when the rebuilt MP3 hash matches the existing bytes. Recovery
+requires the same effective encoder output and available cache entries.
+
+Pass the plan, report, and output to the offline validator before
+accepting an artifact.
+
+```sh
+md2audio verify-report --segment-plan PLAN.json --provider-config providers.toml \
+  --verification-config verification.toml --verification-report private/report.json \
+  -o verified.mp3
+```
+
+The validator checks the exact plan-file bytes, effective requests and text,
+ordered IDs, selected evidence, candidate digest, and MP3 digest. It returns
+JSON containing the following bindings on success.
+
+| Field | Binding |
+| --- | --- |
+| `plan_file_sha256` | SHA-256 of the raw UTF-8 segment-plan file bytes. Compare directly with the approved file. |
+| `plan_sha256` | SHA-256 of the ordered semantic plan entries, each with its ID, native request key and exact text hash. |
+| `text_sha256` | SHA-256 of the canonical JSON ordered array of `[id, exact_text]` pairs. |
+| `candidate_sha256` | SHA-256 of the canonical JSON ordered selected entries with ID, native WAV SHA-256, text SHA-256 and half-open `start_frame`/`end_frame` boundaries. |
+| `output.sha256` | SHA-256 of the published MP3 bytes. `output` also contains decoded frames and sample rate. |
+
+Canonical JSON here means compact UTF-8 JSON, with sorted object keys and
+Unicode emitted directly. The report includes the per-ID exact text, text
+hash, source interval, attempts, selected native audio digest, diagnostics,
+coverage, and aggregate metrics. A metadata-only plan edit changes the raw
+file hash. Rerun strict synthesis to rebind the existing evidence to the
+new plan-file bytes without uploading audio. Treat the report as private
+local evidence. For resumed or recovered files, validate the current MP3
+and report together before downstream publication.

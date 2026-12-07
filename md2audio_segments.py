@@ -33,6 +33,7 @@ from md2audio_speech import (
     assemble_audio,
     cache_directory,
     cached_audio,
+    digest_bytes,
     load_providers,
     require_ffmpeg,
     synthesize_requests,
@@ -58,6 +59,7 @@ class Plan:
     language: str
     approval: str
     segments: list[Segment]
+    file_sha256: str
 
 
 def _json_object(pairs):
@@ -118,7 +120,7 @@ def load_plan(path: Path, config: Path) -> Plan:
             segments.append(Segment(identifier, entry.get("text"), reference, source))
         except SpeechError as exc:
             raise SpeechError(f"Segment {index}: {exc}") from None
-    return Plan(path.parent, provider, language, approval, segments)
+    return Plan(path.parent, provider, language, approval, segments, digest_bytes(raw))
 
 
 def _prepare(plan: Plan, work: Path, ffmpeg: str | None) -> list[SpeechRequest]:
@@ -205,6 +207,7 @@ def preview_plan(plan: Plan, *, use_cache: bool) -> dict:
         requests = _prepare(plan, Path(directory), None)
         return {
             "schema": "md2audio.segment-preview.v1",
+            "plan_file_sha256": plan.file_sha256,
             "provider": plan.provider.name,
             "profile": plan.provider.profile,
             "model": plan.provider.model,
@@ -214,6 +217,7 @@ def preview_plan(plan: Plan, *, use_cache: bool) -> dict:
             "timing": "measured-segments",
             "segments": [
                 {"id": segment.id, "request_key": request.key,
+                 "text_sha256": digest_bytes(request.fields["input"].encode("utf-8")),
                  "cache": _cache_status(request, cache),
                  "reference": request.context}
                 for segment, request in zip(plan.segments, requests)
@@ -222,9 +226,20 @@ def preview_plan(plan: Plan, *, use_cache: bool) -> dict:
 
 
 def capabilities() -> dict:
+    from md2audio_verification import MODEL, POLICY, REPORT_SCHEMA
+    from md2audio_verified_plan import EXIT_CODES, MAX_RETRIES
+
     return {
         "schema": "md2audio.capabilities.v1",
         "segment_plan_schema": SCHEMA,
+        "verification": {
+            "modes": ["segment-plan"], "profile": "free-tier-only", "strict": True,
+            "provider": "groq", "model": MODEL, "policy": POLICY, "report_schema": REPORT_SCHEMA,
+            "config_schema_version": 1, "default_api_key_env": "GROQ_API_KEY",
+            "required_flags": ["--verify", "--free-tier-only", "--verification-config", "--verification-report"],
+            "offline_flag": "--verify-offline", "validation_command": "verify-report",
+            "max_verification_retries": MAX_RETRIES, "exit_codes": EXIT_CODES,
+        },
         "provider_config_schema_version": 2,
         "profiles": {
             "edge": {"voice": "preset", "serialized": True},

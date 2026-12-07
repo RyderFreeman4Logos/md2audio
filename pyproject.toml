@@ -15,7 +15,7 @@ dependencies = [
 dev = ["pytest>=8.0"]
 
 [tool.setuptools]
-py-modules = ["md2audio", "md2audio_dialogue", "md2audio_local", "md2audio_models", "md2audio_speech", "md2audio_reference", "md2audio_segments"]
+py-modules = ["md2audio", "md2audio_dialogue", "md2audio_local", "md2audio_models", "md2audio_speech", "md2audio_reference", "md2audio_segments", "md2audio_verification", "md2audio_verified_plan"]
 
 [project.scripts]
 md2audio = "md2audio:main"

@@ -148,6 +148,7 @@ class SpeechRequest:
     fields: dict
     context: dict | None = None
     reference_wav: Path | None = None
+    cache_variant: str | None = None
 
     @property
     def identity(self) -> dict:
@@ -160,6 +161,7 @@ class SpeechRequest:
             "sample_rate": self.provider.sample_rate,
             "request_sha256": digest_bytes(canonical_json(self.fields)),
             "reference": self.context,
+            **({"cache_variant": self.cache_variant} if self.cache_variant is not None else {}),
         }
 
     @property
