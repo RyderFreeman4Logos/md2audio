@@ -681,9 +681,10 @@ def _volume_multiplier(value: str) -> str:
     return value
 
 
-def _add_common(p: argparse.ArgumentParser) -> None:
+def _add_common(p: argparse.ArgumentParser, *, input_optional: bool = False) -> None:
     """Register arguments shared by synth and bundle subcommands."""
-    p.add_argument("input", type=Path, help="Input file (markdown or plain text)")
+    p.add_argument("input", type=Path, nargs="?" if input_optional else None,
+                   help="Input file (markdown or plain text)")
     p.add_argument("-o", "--output", type=Path,
                    help="Output audio file (default: ~/w/<stem>.mp3)")
     g = p.add_argument_group("TTS")
@@ -715,25 +716,27 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     g.add_argument("--seed", type=int,
                    help="Automatic mode: deterministic speaker-to-voice assignment seed")
     g.add_argument("--speaker-config", type=Path,
-                   help="TOML file mapping each speaker label to an Edge voice")
+                   help="TOML file mapping each speaker label to a voice")
     g.add_argument("--no-cache", action="store_true",
-                   help="Multi-speaker mode: synthesize every turn without reading or writing cache")
+                   help="Synthesize without reading or writing multi-speaker or external speech cache")
 
 
-def _resolve(args) -> tuple[Path, str]:
+def _resolve(args, *, preview: bool = False) -> tuple[Path, str]:
     """Validate input, resolve output path, read and process text."""
     if not args.input.exists():
         print(f"Error: {args.input} not found", file=sys.stderr)
         sys.exit(1)
     out = args.output or Path.home() / "w" / f"{args.input.stem}.mp3"
-    out.parent.mkdir(parents=True, exist_ok=True)
+    if not preview:
+        out.parent.mkdir(parents=True, exist_ok=True)
     raw = args.input.read_text(encoding="utf-8")
     text = raw if args.no_strip else strip_markdown(raw)
-    print(f"Input:  {args.input} ({len(raw)} chars → {len(text)} after processing)")
+    if not preview:
+        print(f"Input:  {args.input} ({len(raw)} chars → {len(text)} after processing)")
     return out, text
 
 
-def _resolve_dialogue(args) -> tuple[Path, list[DialogueTurn]]:
+def _resolve_dialogue(args, *, preview: bool = False) -> tuple[Path, list[DialogueTurn]]:
     """Read, parse, and optionally strip a multi-speaker input document."""
     if not args.input.exists():
         raise ValueError(f"Input file not found: {args.input}")
@@ -753,10 +756,11 @@ def _resolve_dialogue(args) -> tuple[Path, list[DialogueTurn]]:
         turns.append(DialogueTurn(turn.speaker, text))
     if not turns:
         raise ValueError("Multi-speaker input contains no speakable dialogue turns.")
-    print(
-        f"Input:  {args.input} ({len(raw)} chars → "
-        f"{sum(len(turn.text) for turn in turns)} across {len(turns)} turns)"
-    )
+    if not preview:
+        print(
+            f"Input:  {args.input} ({len(raw)} chars → "
+            f"{sum(len(turn.text) for turn in turns)} across {len(turns)} turns)"
+        )
     return out, turns
 
 
@@ -875,17 +879,17 @@ def _local_model_for_input(args, text: str) -> Path:
 # Subcommands
 # ---------------------------------------------------------------------------
 
-def _external_preset(args) -> None:
-    from md2audio_reference import SpeakerBindings, VoiceBinding, load_speaker_bindings, speaker_requests
-    from md2audio_speech import load_providers, render_dialogue
+def _external_input(args, *, preview: bool = False):
+    from md2audio_reference import SpeakerBindings, VoiceBinding, load_speaker_bindings
+    from md2audio_speech import load_providers
 
     providers = load_providers(args.provider_config)
     if args.multi_speaker:
         bindings = load_speaker_bindings(args.speaker_config)
-        out, turns = _resolve_dialogue(args)
+        out, turns = _resolve_dialogue(args, preview=preview)
         root = args.speaker_config.parent
     else:
-        out, text = _resolve(args)
+        out, text = _resolve(args, preview=preview)
         turns = [DialogueTurn("voice", text)]
         bindings = SpeakerBindings({"voice": VoiceBinding(args.provider, args.voice)}, None, None)
         root = args.input.parent
@@ -895,6 +899,14 @@ def _external_preset(args) -> None:
         raise ValueError("Speaker config is missing a dialogue speaker")
     edge = {speaker: bindings.voices[speaker].voice for speaker in speakers
             if bindings.voices[speaker].provider == "edge"}
+    return out, turns, bindings, providers, edge, root
+
+
+def _external_preset(args) -> None:
+    from md2audio_reference import speaker_requests
+    from md2audio_speech import render_dialogue
+
+    out, turns, bindings, providers, edge, root = _external_input(args)
     if edge:
         try:
             voices = fetch_voices()
@@ -903,7 +915,7 @@ def _external_preset(args) -> None:
                           UserWarning, stacklevel=2)
             voices = None
         resolve_config_voice_map(list(edge), edge, voices)
-    if len(edge) == len(speakers):
+    if all(turn.speaker in edge for turn in turns):
         bounds = synthesize_dialogue(turns, edge, args.speed, out, use_cache=not args.no_cache)
     else:
         def render_edge(turn, voice, output):
@@ -928,7 +940,16 @@ def _cmd_synth(args) -> None:
     """Synthesize audio, with optional SRT and video."""
     if getattr(args, "provider_config", None) is not None:
         try:
-            _external_preset(args)
+            plan_path = getattr(args, "segment_plan", None)
+            if plan_path is None:
+                _external_preset(args)
+            else:
+                from md2audio_segments import load_plan, render_plan
+                plan = load_plan(plan_path, args.provider_config)
+                out = args.output or Path.home() / "w" / f"{plan_path.stem}.mp3"
+                bounds = render_plan(plan, out, use_cache=not args.no_cache)
+                _external_extras(args, out, bounds)
+                print(f"Saved:  {out}")
         except (RuntimeError, ValueError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
@@ -1090,8 +1111,58 @@ def _cmd_bundle(args) -> None:
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _validate_external_args(args, parser) -> None:
+    if args.provider_config is None or args.local_tts:
+        parser.error("external speech requires --provider-config and conflicts with --local-tts")
+    if args.segment_plan is not None:
+        if any(value is not None for value in (
+                args.input, args.voice, args.provider, args.threads, args.volume, args.local_model,
+                args.speaker_config, args.speaker_gender, args.speaker_locale, args.speaker_language, args.seed
+        )) or args.multi_speaker or args.no_strip or args.speed != DEFAULT_SPEED:
+            parser.error("--segment-plan conflicts with text input, voice/speaker and preprocessing options")
+        return
+    if args.input is None:
+        parser.error("external speech requires an input file or --segment-plan")
+    if args.multi_speaker:
+        if args.speaker_config is None or args.provider is not None:
+            parser.error("external dialogue requires --speaker-config and conflicts with --provider")
+        _validate_multi_speaker_args(args, parser)
+    elif not args.provider or args.provider == "edge" or not args.voice:
+        parser.error("external preset speech requires a configured --provider and --voice")
+    elif any((args.speaker_config, args.speaker_gender, args.speaker_locale,
+              args.speaker_language, args.seed is not None)):
+        parser.error("speaker selectors require --multi-speaker")
+    _validate_local_tts_args(args, parser)
+
+
+def _add_external(parser) -> None:
+    parser.add_argument("--segment-plan", type=Path, help="Ordered reference-conditioned speech plan (JSON)")
+    parser.add_argument("--provider-config", type=Path, help="TOML configuration for external speech providers")
+    parser.add_argument("--provider", help="Configured external provider for single-voice synthesis")
+
+
+def _external_json(args) -> None:
+    import json
+    from md2audio_segments import capabilities, load_plan, preview_plan, preview_turns, voice_catalog
+
+    try:
+        if args.command == "capabilities":
+            result = capabilities()
+        elif args.command == "voices":
+            result = voice_catalog(args.provider_config, args.speaker_config)
+        elif args.segment_plan is not None:
+            result = preview_plan(load_plan(args.segment_plan, args.provider_config), use_cache=not args.no_cache)
+        else:
+            _, turns, bindings, providers, _, root = _external_input(args, preview=True)
+            result = preview_turns(turns, bindings, providers, root, args.speed, use_cache=not args.no_cache)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 def main() -> None:
-    _commands = {"synth", "bundle"}
+    _commands = {"synth", "bundle", "capabilities", "plan", "voices"}
     if len(sys.argv) > 1 and sys.argv[1] not in _commands | {"-h", "--help"}:
         sys.argv.insert(1, "synth")
 
@@ -1102,9 +1173,8 @@ def main() -> None:
     sub = top.add_subparsers(dest="command")
 
     sp = sub.add_parser("synth", help="Synthesize audio (default when omitted)")
-    _add_common(sp)
-    sp.add_argument("--provider-config", type=Path, help="TOML configuration for external speech providers")
-    sp.add_argument("--provider", help="Configured external provider for single-voice synthesis")
+    _add_common(sp, input_optional=True)
+    _add_external(sp)
     g = sp.add_argument_group("Extras")
     g.add_argument("--srt", action="store_true", help="Also generate SRT subtitles")
     g.add_argument("--video", action="store_true", help="Also generate MP4 video")
@@ -1112,21 +1182,35 @@ def main() -> None:
     bp = sub.add_parser("bundle", help="Generate audio + SRT + video in one step")
     _add_common(bp)
 
+    cp = sub.add_parser("capabilities", help="Print supported providers and audio capabilities as JSON")
+    cp.add_argument("--json", action="store_true", help="Output JSON (default)")
+    pp = sub.add_parser("plan", help="Validate and preview external requests offline as JSON")
+    _add_common(pp, input_optional=True)
+    _add_external(pp)
+    pp.add_argument("--json", action="store_true", help="Output JSON (default)")
+    vp = sub.add_parser("voices", help="Print the explicitly configured voice catalog as JSON")
+    vp.add_argument("--provider-config", type=Path, required=True)
+    vp.add_argument("--speaker-config", type=Path, required=True)
+    vp.add_argument("--json", action="store_true", help="Output JSON (default)")
+
     args = top.parse_args()
-    if args.command == "synth" and (args.provider_config is not None or args.provider is not None):
-        if args.provider_config is None or args.local_tts:
-            top.error("external speech requires --provider-config and conflicts with --local-tts")
-        if args.multi_speaker:
-            if args.speaker_config is None or args.provider is not None:
-                top.error("external dialogue requires --speaker-config and conflicts with --provider")
-            _validate_multi_speaker_args(args, top)
-        elif not args.provider or args.provider == "edge" or not args.voice:
-            top.error("external preset speech requires a configured --provider and --voice")
-        elif any((args.speaker_config, args.speaker_gender, args.speaker_locale,
-                  args.speaker_language, args.seed is not None)):
-            top.error("speaker selectors require --multi-speaker")
-        _validate_local_tts_args(args, top)
-    elif args.command is not None:
+    if args.command == "plan":
+        if args.output is not None:
+            top.error("plan previews do not accept --output")
+        _validate_external_args(args, top)
+    if args.command in ("capabilities", "plan", "voices"):
+        _external_json(args)
+        return
+
+    if args.command == "synth":
+        if any((args.segment_plan, args.provider_config, args.provider is not None)):
+            _validate_external_args(args, top)
+            _cmd_synth(args)
+            return
+        if args.input is None:
+            top.error("synth requires an input file or --segment-plan")
+
+    if args.command is not None:
         _validate_local_tts_args(args, top)
         _validate_multi_speaker_args(args, top)
     if args.command == "synth":

@@ -33,6 +33,8 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_WAV_BYTES = 64 * 1024 * 1024
 MP3_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
 RETRY_ATTEMPTS = 3
+QWEN_MAX_INPUT_CHARS = 500
+QWEN_MAX_BODY_BYTES = 4 * 1024 * 1024
 
 
 class SpeechError(RuntimeError):
@@ -107,7 +109,7 @@ def load_providers(path: Path) -> dict[str, Provider]:
         except ValueError:
             raise SpeechError(f"Provider {name} needs an HTTP(S) base_url with an optional /v1 path") from None
         rate = entry.get("sample_rate", 24000)
-        max_chars = 500 if profile == "qwen3-tts-base" else 100_000
+        max_chars = QWEN_MAX_INPUT_CHARS if profile == "qwen3-tts-base" else 100_000
         limit = entry.get("max_input_chars", min(4000, max_chars))
         timeout = entry.get("timeout_seconds", 86400)
         connect = entry.get("connect_timeout_seconds", 10)
@@ -179,13 +181,17 @@ class SpeechRequest:
                     yield base64.b64encode(chunk)
             yield suffix
 
+        if size > QWEN_MAX_BODY_BYTES:
+            raise SpeechError("Base speech request exceeds the encoded request size limit")
         return aiohttp.payload.AsyncIterablePayload(chunks(), content_type="application/json"), size
 
 
-def checked_text(text: str, limit: int, label: str) -> None:
+def checked_text(text: str, limit: int, label: str, *, qwen: bool = False) -> None:
     if (not isinstance(text, str) or not text.strip() or len(text) > limit or "\0" in text or
             any("\ud800" <= char <= "\udfff" for char in text)):
         raise SpeechError(f"{label} must be nonempty Unicode text within {limit} characters")
+    if qwen and any(ord(char) < 32 and char not in "\t\r\n" for char in text):
+        raise SpeechError(f"{label} contains an unsupported control character")
 
 
 def preset_request(provider: Provider, text: str, voice: str, speed: float) -> SpeechRequest:
@@ -201,8 +207,8 @@ def preset_request(provider: Provider, text: str, voice: str, speed: float) -> S
 
 
 def cache_directory() -> Path:
-    root = os.environ.get("XDG_CACHE_HOME")
-    return (Path(root) if root else Path.home() / ".cache") / "md2audio" / "external-speech-v1"
+    root = Path(os.environ.get("XDG_CACHE_HOME", ""))
+    return (root if root.is_absolute() else Path.home() / ".cache") / "md2audio" / "external-speech-v1"
 
 
 @dataclass(frozen=True)
@@ -413,7 +419,7 @@ def convert_audio(ffmpeg: str, args: list[str]) -> None:
 
 
 def assemble_audio(items: list[tuple[str, Audio, list[dict] | None]], output: Path, work: Path,
-                   ffmpeg: str) -> list[dict]:
+                   ffmpeg: str, *, comment: str | None = None) -> list[dict]:
     """Stream normalized PCM in input order and publish one final MP3."""
     rate = max(audio.rate for _, audio, _ in items)
     combined = work / "combined.pcm"
@@ -440,7 +446,9 @@ def assemble_audio(items: list[tuple[str, Audio, list[dict] | None]], output: Pa
     pending = Path(filename)
     try:
         convert_audio(ffmpeg, ["-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", str(combined),
-                               "-c:a", "libmp3lame", "-q:a", "2", str(pending)])
+                               "-c:a", "libmp3lame", "-q:a", "2",
+                               *(["-metadata", f"comment={comment}"] if comment else []),
+                               str(pending)])
         with pending.open("rb") as result:
             if not result.read(1):
                 raise SpeechError("Encoder produced empty audio")

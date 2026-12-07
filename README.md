@@ -209,3 +209,186 @@ requires network access to Edge TTS):
 md2audio synth transcript.md -o ~/tmp/dialogue.mp3 \
   --multi-speaker --speaker-gender male --speaker-language en --seed 42
 ```
+
+## External speech
+
+An external server owns admission, queueing, and inference. md2audio submits
+all uncached requests without a client inference limit. Use a server that can
+queue an episode's pending requests. FFmpeg is required for external audio
+assembly. Install and operate the service separately.
+
+Configure an operator-controlled endpoint and pin its deployed model revision.
+Provider URLs may end in `/v1`. Use a private endpoint or an authenticated
+HTTPS endpoint that is approved to receive the supplied text and audio.
+
+```toml
+# providers.toml
+schema_version = 2
+
+[providers.local_hq]
+type = "openai-speech"
+profile = "qwen3-tts-base"
+base_url = "http://127.0.0.1:8000"
+model = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+model_revision = "5d83992436eae1d760afd27aff78a71d676296fc"
+bearer_token_env = "LOCAL_TTS_API_KEY"
+# Optional non-secret deployment or consent namespace:
+authorization_scope = "approved-dubbing"
+# Optional queue-plus-synthesis deadline (default 86400):
+timeout_seconds = 86400
+# Optional connection deadline (default 10):
+connect_timeout_seconds = 10
+
+[providers.preset_hq]
+profile = "preset"
+base_url = "http://127.0.0.1:8001"
+model = "operator-configured-preset-model"
+model_revision = "operator-pinned-revision"
+sample_rate = 24000
+```
+
+`local_hq` defaults to `qwen3-tts-base`. Other names default to `preset`.
+External adapters currently accept `response_format = "wav"` and default speed.
+The preset profile accepts the configured model/voice and verifies mono PCM16
+at the configured MP3-compatible sample rate (24 kHz by default). It does
+not require a bearer token unless `bearer_token_env` is configured.
+
+```bash
+md2audio synth input.txt --provider-config providers.toml \
+  --provider preset_hq --voice my-server-voice -o output.mp3
+md2audio synth dialogue.md --multi-speaker --speaker-config speakers.toml \
+  --provider-config providers.toml -o output.mp3
+```
+
+Preview explicit routes offline with `md2audio plan INPUT ... --json`. Pass the
+same provider and speaker selection flags as `synth`. Show the configured
+voice catalog with `md2audio voices --provider-config providers.toml
+--speaker-config speakers.toml --json`.
+
+A speaker config can mix preset providers:
+
+```toml
+# speakers.toml
+schema_version = 2
+
+[speakers.Host]
+voice = "zh-CN-YunyangNeural"
+
+[speakers.Guest]
+provider = "preset_hq"
+voice = "my-server-voice"
+```
+
+An omitted speaker provider selects Edge. Within a synthesis invocation, Edge
+turns run serially and can overlap external requests. An all-external run never
+requests the Edge voice list.
+
+### Ordered segment plans
+
+Use this mode when each translated chunk has its own approved original audio
+reference. Obtain authorization for the specific voices, endpoint, and use.
+`authorization_ref` identifies that approval and contains no credentials.
+The caller verifies consent, reference accuracy, and any disclosure required
+for sharing. The MP3 is labeled as reference-conditioned translated speech.
+
+```bash
+md2audio capabilities --json
+md2audio plan --segment-plan PLAN.json --provider-config providers.toml --json
+md2audio synth --segment-plan PLAN.json --provider-config providers.toml -o output.mp3
+```
+
+The plan is UTF-8 JSON. Supply the SHA-256 of the reference file in place of
+the placeholder.
+
+```json
+{
+  "schema": "md2audio.segment-plan.v1",
+  "provider": "local_hq",
+  "target_language": "zh",
+  "authorization_ref": "operator-approved-use-001",
+  "segments": [
+    {
+      "id": "c000001",
+      "text": "这里是翻译后的原样文本。",
+      "reference": {
+        "audio_path": "references/c000001.wav",
+        "sha256": "<64 lowercase hexadecimal characters>",
+        "mode": "icl",
+        "source_language": "en",
+        "text": "This is the matching transcript from the source audio."
+      },
+      "source": {
+        "start_ms": 1200,
+        "end_ms": 6200,
+        "reference_start_ms": 2200,
+        "reference_end_ms": 6200
+      }
+    }
+  ]
+}
+```
+
+The array determines output order. IDs must be unique and stable. Start each
+ID with a letter or digit. Use at most 128 ASCII letters, digits, periods,
+underscores, or hyphens.
+Source and reference coordinates are absolute milliseconds on the original
+timeline. The reference interval must lie inside its source span. The clip
+must match the declared reference duration within 1 ms. Use relative paths
+inside the plan directory without symlinks. Optional `speaker`,
+`speaker_label`, and `provenance` fields do not affect synthesis.
+
+The Qwen Base profile sends each exact translated text and approved reference
+to `POST /v1/audio/speech`. It maps `zh` and `en` to `Chinese` and `English`.
+References must be 3–15 seconds of 8–48 kHz mono or stereo PCM16. The client
+sends WAV directly or decodes 16-bit FLAC to WAV without resampling.
+It checks for unusable signal and excessive clipping. The encoded request
+must fit within 4 MiB. For `icl`, provide the exact matching original-language text. For `xvector`,
+the client omits the original text. Optional `source_language` is advisory.
+The client does not crop references, invent transcripts, or register voices.
+Target text and ICL transcripts each have a 500-character Unicode limit.
+The client rejects ASCII control characters other than tab and line breaks.
+Set `max_input_chars` to a
+smaller value when your deployment requires it. Split long inputs upstream.
+The profile verifies native 24 kHz mono PCM16 WAV. When the service sends
+`X-Model-Revision`, its value must match `model_revision`. For compatible
+services that omit the header, the configured revision is authoritative.
+A response marked `X-Audio-Truncated: true` fails validation.
+
+To use one approved clip for all turns of an explicit speaker, replace that
+speaker's preset `voice` with a reference descriptor. Set `target_language`
+and `authorization_ref` at the top of the speaker config. Reference paths are
+relative to that config in speaker mode.
+
+```toml
+schema_version = 2
+target_language = "en"
+authorization_ref = "operator-approved-use-001"
+
+[speakers.Guest]
+provider = "local_hq"
+
+[speakers.Guest.reference]
+audio_path = "references/guest.flac"
+sha256 = "<64 lowercase hexadecimal characters>"
+mode = "xvector"
+```
+
+Offline plan preview verifies every reference and reports ordered request keys
+and cache state without an API credential. It omits raw text and audio. The
+input hash, prepared WAV hash, approval marker, optional authorization scope,
+source interval, exact effective request, provider, and pinned revision
+determine reference-conditioned cache identity. No platform speaker identity
+or bearer token enters the cache key. The configured service receives the
+speech request without the approval marker or local filenames.
+
+Verified native audio and receipts are stored in the private directory
+`$XDG_CACHE_HOME/md2audio/external-speech-v1/`, or beneath `~/.cache` by default.
+Protect cached synthesized audio as you would the output. Remove the relevant
+cache and output artifacts when their authorization expires or is withdrawn.
+Temporary reference copies are removed after a normal run. Use `--no-cache`
+to bypass persistent reuse. Successful segments remain cached when another
+request fails. The destination MP3 is replaced only after ordered assembly
+succeeds. The client retries explicit HTTP 429/503 responses up to three total
+attempts within the deadline and honors `Retry-After`. Rerun to resume after a
+transport error with an unknown server outcome. External SRT cues use measured
+segment durations. They do not provide provider word timestamps.

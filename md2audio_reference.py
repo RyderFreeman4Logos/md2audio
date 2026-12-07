@@ -6,11 +6,14 @@ import hashlib
 import os
 import re
 import stat
+import sys
 import wave
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 
 from md2audio_speech import (
+    QWEN_MAX_INPUT_CHARS,
     SHA256,
     Provider,
     SpeechError,
@@ -19,13 +22,13 @@ from md2audio_speech import (
     convert_audio,
     digest_file,
     preset_request,
+    require_ffmpeg,
     tomllib,
 )
 
 LANGUAGES = {"zh": "Chinese", "en": "English"}
 REFERENCE_SECONDS = (3, 15)
 REFERENCE_RATES = (8000, 48000)
-REFERENCE_TEXT_LIMIT = 4000
 MAX_REFERENCE_BYTES = 4 * 1024 * 1024
 
 
@@ -73,7 +76,7 @@ def parse_reference(value) -> Reference:
         raise SpeechError("Reference source_language must be a language tag or null")
     text = value.get("text")
     if mode == "icl":
-        checked_text(text, REFERENCE_TEXT_LIMIT, "Original reference text for ICL")
+        checked_text(text, QWEN_MAX_INPUT_CHARS, "Original reference text for ICL", qwen=True)
     elif text is not None:
         if not isinstance(text, str):
             raise SpeechError("Optional original reference text must be a string or null")
@@ -125,18 +128,31 @@ def _check_format(channels: int, bits: int, rate: int, frames: int) -> None:
 
 
 def _check_wav(path: Path) -> tuple[int, int, int]:
-    with wave.open(str(path), "rb") as stream:
-        channels, width, rate, frames, _, _ = stream.getparams()
-        _check_format(channels, width * 8, rate, frames)
-        size = 0
-        has_signal = False
-        while block := stream.readframes(32768):
-            size += len(block)
-            has_signal |= block.count(b"\x00") != len(block)
-        if size != frames * channels * width:
-            raise SpeechError("Reference WAV is truncated")
-        if not has_signal:
-            raise SpeechError("Reference WAV is silent")
+    with path.open("rb") as file:
+        header = file.read(12)
+        if (len(header) != 12 or header[:4] != b"RIFF" or
+                int.from_bytes(header[4:8], "little") + 8 != os.fstat(file.fileno()).st_size):
+            raise SpeechError("Reference has an invalid WAV container size")
+        file.seek(0)
+        with wave.open(file, "rb") as stream:
+            channels, width, rate, frames, _, _ = stream.getparams()
+            _check_format(channels, width * 8, rate, frames)
+            count = clipped = 0
+            low, high = 32767, -32768
+            while block := stream.readframes(32768):
+                if len(block) % (channels * width):
+                    raise SpeechError("Reference WAV is truncated")
+                samples = array("h", block)
+                if sys.byteorder != "little":
+                    samples.byteswap()
+                count += len(samples)
+                clipped += samples.count(-32768) + samples.count(32767)
+                low = min(low, min(samples))
+                high = max(high, max(samples))
+    if count != frames * channels:
+        raise SpeechError("Reference WAV is truncated")
+    if high - low < 64 or clipped * 5 >= count:
+        raise SpeechError("Reference has no usable signal or excessive clipping")
     return channels, rate, frames
 
 
@@ -156,7 +172,7 @@ def _flac_format(path: Path) -> tuple[int, int, int]:
     return channels, rate, frames
 
 
-def prepare_reference(root: Path, reference: Reference, work: Path, ffmpeg: str,
+def prepare_reference(root: Path, reference: Reference, work: Path, ffmpeg: str | None,
                       prepared: dict[tuple[str, str], PreparedReference]) -> PreparedReference:
     key = (reference.audio_path, reference.sha256)
     if key in prepared:
@@ -170,7 +186,7 @@ def prepare_reference(root: Path, reference: Reference, work: Path, ffmpeg: str,
         if suffix == ".flac":
             expected = _flac_format(copied)
             # The extra second bounds decoder output if STREAMINFO understates the length.
-            convert_audio(ffmpeg, ["-f", "flac", "-i", str(copied), "-map", "0:a:0", "-map_metadata",
+            convert_audio(ffmpeg or require_ffmpeg(), ["-f", "flac", "-i", str(copied), "-map", "0:a:0", "-map_metadata",
                                    "-1", "-t", "16", "-c:a", "pcm_s16le", str(wav)])
             copied.unlink()
             actual = _check_wav(wav)
@@ -190,7 +206,7 @@ def reference_request(provider: Provider, text: str, language: str, approval: st
                       reference: Reference, audio: PreparedReference, source: dict | None = None) -> SpeechRequest:
     if provider.profile != "qwen3-tts-base":
         raise SpeechError(f"Provider {provider.name} lacks the Qwen Base reference capability")
-    checked_text(text, provider.max_input_chars, "Translated speech input")
+    checked_text(text, provider.max_input_chars, "Translated speech input", qwen=True)
     fields = {
         "model": provider.model, "input": text, "task_type": "Base",
         "language": LANGUAGES[language], "response_format": "wav",
@@ -206,7 +222,10 @@ def reference_request(provider: Provider, text: str, language: str, approval: st
         "wire_reference_sha256": audio.sha256,
         "source": source,
     }
-    return SpeechRequest(provider, fields, context, audio.wav)
+    request = SpeechRequest(provider, fields, context, audio.wav)
+    # Validate the actual JSON plus base64 length during offline preparation.
+    request.payload()
+    return request
 
 
 @dataclass(frozen=True)
@@ -259,7 +278,7 @@ def load_speaker_bindings(path: Path) -> SpeakerBindings:
 
 
 def speaker_requests(turns, bindings: SpeakerBindings, providers, speed: float, root: Path,
-                     work: Path, ffmpeg: str) -> list[SpeechRequest | None]:
+                     work: Path, ffmpeg: str | None) -> list[SpeechRequest | None]:
     prepared = {}
     requests = []
     for turn in turns:

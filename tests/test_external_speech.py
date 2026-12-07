@@ -17,11 +17,17 @@ from md2audio_speech import (
 )
 
 
-def wav_bytes(frames=240, sample=1000, rate=24000):
+def wav_bytes(frames=240, sample=1000, rate=24000, *, alternate=False):
     output = io.BytesIO()
     with wave.open(output, "wb") as stream:
         stream.setparams((1, 2, rate, 0, "NONE", ""))
-        stream.writeframes(sample.to_bytes(2, "little", signed=True) * frames)
+        positive = sample.to_bytes(2, "little", signed=True)
+        if alternate:
+            negative = (-sample).to_bytes(2, "little", signed=True)
+            pcm = (positive + negative) * (frames // 2) + positive * (frames % 2)
+        else:
+            pcm = positive * frames
+        stream.writeframes(pcm)
     return output.getvalue()
 
 
@@ -147,7 +153,7 @@ def test_reference_speaker_keeps_exact_icl_text_and_checks_revision(tmp_path, mo
     from md2audio_speech import digest_bytes
 
     monkeypatch.setenv("MD2AUDIO_TEST_TOKEN", "synthetic-token")
-    clip = wav_bytes(frames=3 * 24000)
+    clip = wav_bytes(frames=3 * 24000, alternate=True)
     (tmp_path / "ref.wav").write_bytes(clip)
     speaker_file = tmp_path / "speakers.toml"
     speaker_file.write_text(
@@ -187,5 +193,160 @@ def test_reference_speaker_keeps_exact_icl_text_and_checks_revision(tmp_path, mo
             assert request.key in await synthesize_requests({request.key: request}, tmp_path, cache)
             assert count == 2
             assert request.identity["reference"]["authorization_ref"] == "synthetic-approval"
+
+    asyncio.run(run())
+
+
+def test_mixed_cli_edge_serial_and_external_lane_independent(tmp_path, monkeypatch, capsys):
+    import subprocess
+    import sys
+    import threading
+
+    import md2audio
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("MD2AUDIO_TEST_TOKEN", "synthetic-token")
+    edge_wave = tmp_path / "edge.wav"
+    edge_wave.write_bytes(wav_bytes(2400))
+    edge_mp3 = tmp_path / "edge.mp3"
+    subprocess.run([require_ffmpeg(), "-loglevel", "error", "-i", str(edge_wave), str(edge_mp3)], check=True)
+    document = tmp_path / "dialogue.md"
+    document.write_text("**Edge:** First\n**HQ:** Second\n**Edge:** Third\n**HQ:** Fourth\n")
+    speakers = tmp_path / "speakers.toml"
+    speakers.write_text(
+        '[speakers.Edge]\nvoice = "zh-CN-YunyangNeural"\n'
+        '[speakers.HQ]\nprovider = "local_hq"\nvoice = "preset-test"\n'
+    )
+    config, output = tmp_path / "providers.toml", tmp_path / "out.mp3"
+    edge_entered = threading.Event()
+    external_received = threading.Event()
+    edge_order = []
+    external_order = []
+    def fetch_voices():
+        assert external_received.is_set() or sys.argv[1] == "synth"
+        return [{"ShortName": "zh-CN-YunyangNeural", "Locale": "zh-CN", "Gender": "Male"}]
+
+    monkeypatch.setattr(md2audio, "fetch_voices", fetch_voices)
+
+    def edge_render(turns, voices, speed, output, *, use_cache):
+        turn, = turns
+        assert voices == {"Edge": "zh-CN-YunyangNeural"}
+        edge_order.append(turn.text)
+        if turn.text == "First":
+            edge_entered.set()
+            assert external_received.wait(4)
+            assert edge_order == ["First"]
+        output.write_bytes(edge_mp3.read_bytes())
+        return [{"text": turn.text, "offset": 0, "duration": 1_000_000}]
+
+    monkeypatch.setattr(md2audio, "synthesize_dialogue", edge_render)
+
+    async def handle(request):
+        body = await request.json()
+        assert body["voice"] == "preset-test"
+        external_order.append(body["input"])
+        if len(external_order) == 2:
+            assert await asyncio.to_thread(edge_entered.wait, 4)
+            external_received.set()
+        return web.Response(body=wav_bytes(2400), content_type="audio/wav")
+
+    async def run():
+        async with speech_server(handle) as url:
+            provider_config(config, url)
+            config_args = ["--speaker-config", str(speakers), "--provider-config", str(config)]
+            monkeypatch.setattr(sys, "argv", ["md2audio", "voices", "--json", *config_args])
+            md2audio.main()
+            catalog = json.loads(capsys.readouterr().out)
+            assert catalog["speakers"]["HQ"]["voice"] == "preset-test"
+
+            dialogue_args = [str(document), "--multi-speaker", *config_args]
+            monkeypatch.setattr(sys, "argv", ["md2audio", "plan", "--json", *dialogue_args])
+            md2audio.main()
+            preview = json.loads(capsys.readouterr().out)
+            assert [turn["provider"] for turn in preview["turns"]] == ["edge", "local_hq"] * 2
+            assert preview["turns"][1]["cache"] == "pending"
+            assert external_order == edge_order == []
+
+            monkeypatch.setattr(sys, "argv", ["md2audio", "synth", *dialogue_args, "-o", str(output), "--srt"])
+            await asyncio.to_thread(md2audio.main)
+
+    asyncio.run(run())
+    assert edge_order == ["First", "Third"]
+    assert sorted(external_order) == ["Fourth", "Second"]
+    subtitles = output.with_suffix(".srt").read_text()
+    assert subtitles.index("First") < subtitles.index("Second") < subtitles.index("Third") < subtitles.index("Fourth")
+
+
+def test_cancel_keeps_successes_and_removes_pending_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("MD2AUDIO_TEST_TOKEN", "synthetic-token")
+
+    async def run():
+        blocked = asyncio.Event()
+        release = asyncio.Event()
+
+        async def handle(request):
+            if (await request.json())["input"] == "Blocked":
+                blocked.set()
+                await release.wait()
+            return web.Response(body=wav_bytes(), content_type="audio/wav")
+
+        async with speech_server(handle) as url:
+            provider = provider_config(tmp_path / "providers.toml", url)
+            first = preset_request(provider, "First", "test-voice", 1)
+            second = preset_request(provider, "Blocked", "test-voice", 1)
+            cache = tmp_path / "cache"
+            task = asyncio.create_task(synthesize_requests({first.key: first, second.key: second}, tmp_path, cache))
+            try:
+                await asyncio.wait_for(blocked.wait(), 4)
+                async def wait_for_receipt():
+                    while not (cache / f"{first.key}.json").is_file():
+                        await asyncio.sleep(0.01)
+
+                await asyncio.wait_for(wait_for_receipt(), 4)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert not (cache / f"{second.key}.json").exists()
+                assert not list(cache.glob(".speech-*"))
+                monkeypatch.delenv("MD2AUDIO_TEST_TOKEN")
+                assert first.key in await synthesize_requests({first.key: first}, tmp_path, cache)
+            finally:
+                release.set()
+
+    asyncio.run(run())
+
+
+def test_oversized_response_and_unknown_outcome_never_retry(tmp_path, monkeypatch):
+    from md2audio_speech import MAX_WAV_BYTES
+
+    monkeypatch.setenv("MD2AUDIO_TEST_TOKEN", "synthetic-token")
+
+    async def run():
+        calls = []
+        release = asyncio.Event()
+
+        async def handle(request):
+            text = (await request.json())["input"]
+            calls.append(text)
+            if text == "Oversized":
+                response = web.StreamResponse(headers={"Content-Type": "audio/wav",
+                                                       "Content-Length": str(MAX_WAV_BYTES + 1)})
+                await response.prepare(request)
+                return response
+            await release.wait()
+            return web.Response(body=wav_bytes(), content_type="audio/wav")
+
+        async with speech_server(handle) as url:
+            provider = provider_config(tmp_path / "providers.toml", url, timeout=0.25)
+            try:
+                cache = tmp_path / "cache"
+                for text, error in (("Oversized", "bounded audio/wav"), ("Timeout", "transport outcome unknown")):
+                    turn = preset_request(provider, text, "test-voice", 1)
+                    with pytest.raises(SpeechError, match=error):
+                        await synthesize_requests({turn.key: turn}, tmp_path, cache)
+                assert calls == ["Oversized", "Timeout"]
+                assert list(cache.iterdir()) == []
+            finally:
+                release.set()
 
     asyncio.run(run())
