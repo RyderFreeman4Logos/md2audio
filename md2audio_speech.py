@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -276,6 +277,59 @@ def store_audio(request: SpeechRequest, audio: Audio, cache: Path, checksum: str
     return Audio(wav, audio.frames, audio.rate)
 
 
+class _ResponseSpool:
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.output = None
+        self.digest = hashlib.sha256()
+
+    def write(self, block: bytes) -> None:
+        if self.output is None:
+            self.output = tempfile.NamedTemporaryFile(
+                mode="wb", prefix=".speech-", suffix=".wav", dir=self.directory, delete=False,
+            )
+        self.output.write(block)
+        self.digest.update(block)
+
+    def finish(self, request: SpeechRequest, cache: Path | None) -> Audio:
+        if self.output is None:
+            raise SpeechError("Provider returned empty WAV")
+        self.output.flush()
+        os.fsync(self.output.fileno())
+        self.output.close()
+        audio = verify_wav(Path(self.output.name), request.provider.sample_rate)
+        return store_audio(request, audio, cache, self.digest.hexdigest()) if cache is not None else audio
+
+    def discard(self) -> None:
+        if self.output is not None:
+            try:
+                self.output.close()
+            finally:
+                Path(self.output.name).unlink(missing_ok=True)
+
+
+async def _on_disk(operation, *args, executor: ThreadPoolExecutor | None = None):
+    pending = executor.submit(operation, *args) if executor is not None else None
+    job = (asyncio.wrap_future(pending) if pending is not None else
+           asyncio.get_running_loop().run_in_executor(None, operation, *args))
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        if pending is not None and pending.cancel():
+            raise
+        # Once a worker owns the file, join before closing or unlinking it.
+        while not job.done():
+            try:
+                await asyncio.shield(job)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not job.cancelled():
+            job.exception()
+        raise
+
+
 def _retry_delay(value: str | None, attempt: int) -> float:
     if value:
         if re.fullmatch(r"[0-9]{1,12}", value):
@@ -292,8 +346,8 @@ def _retry_delay(value: str | None, attempt: int) -> float:
     return float(2 ** attempt)
 
 
-async def _fetch(session: aiohttp.ClientSession, request: SpeechRequest, token: str | None, out: Path,
-                 cache: Path | None) -> Audio:
+async def _fetch(session: aiohttp.ClientSession, request: SpeechRequest, token: str | None,
+                 spool: _ResponseSpool) -> None:
     provider = request.provider
     deadline = time.monotonic() + provider.timeout_seconds
     headers = {"Content-Type": "application/json", "Accept": "audio/wav", "Accept-Encoding": "identity"}
@@ -328,19 +382,13 @@ async def _fetch(session: aiohttp.ClientSession, request: SpeechRequest, token: 
                     if response.content_type != "audio/wav" or (
                             response.content_length is not None and response.content_length > MAX_WAV_BYTES):
                         raise SpeechError(f"Provider {provider.name} did not return a bounded audio/wav response")
-                    digest = hashlib.sha256()
                     total = 0
-                    with out.open("wb") as output:
-                        async for block in response.content.iter_chunked(65536):
-                            total += len(block)
-                            if total > MAX_WAV_BYTES:
-                                raise SpeechError("Provider audio exceeds the response size limit")
-                            digest.update(block)
-                            output.write(block)
-                        output.flush()
-                        os.fsync(output.fileno())
-                    audio = verify_wav(out, provider.sample_rate)
-                    return store_audio(request, audio, cache, digest.hexdigest()) if cache else audio
+                    async for block in response.content.iter_chunked(65536):
+                        total += len(block)
+                        if total > MAX_WAV_BYTES:
+                            raise SpeechError("Provider audio exceeds the response size limit")
+                        await _on_disk(spool.write, block)
+                    return
         except (asyncio.TimeoutError, aiohttp.ClientError, UnicodeError, ValueError):
             raise SpeechError(
                 f"Provider {provider.name} transport outcome unknown; rerun to resume cached work"
@@ -375,23 +423,24 @@ async def synthesize_requests(requests: dict[str, SpeechRequest], work: Path,
         return ready
 
     connector = aiohttp.TCPConnector(limit=0, limit_per_host=0)
-    async with aiohttp.ClientSession(connector=connector, trust_env=False, auto_decompress=False,
-                                     cookie_jar=aiohttp.DummyCookieJar()) as session:
-        async def fetch_one(key, request, token):
-            parent = cache if cache is not None else work
-            fd, name = tempfile.mkstemp(prefix=".speech-", suffix=".wav", dir=parent)
-            os.close(fd)
-            pending = Path(name)
-            try:
-                return await _fetch(session, request, token, pending, cache)
-            except BaseException:
-                pending.unlink(missing_ok=True)
-                raise
+    # Keep fsync and verification separate from streaming writes and network I/O.
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="speech-publish") as publisher:
+        async with aiohttp.ClientSession(connector=connector, trust_env=False, auto_decompress=False,
+                                         cookie_jar=aiohttp.DummyCookieJar()) as session:
+            async def fetch_one(request, token):
+                spool = _ResponseSpool(cache if cache is not None else work)
+                try:
+                    await _fetch(session, request, token, spool)
+                    return await _on_disk(spool.finish, request, cache, executor=publisher)
+                except BaseException:
+                    if spool.output is not None:
+                        await _on_disk(spool.discard)
+                    raise
 
-        results = await asyncio.gather(
-            *(fetch_one(key, request, token) for key, request, token in missing),
-            return_exceptions=True,
-        )
+            results = await asyncio.gather(
+                *(fetch_one(request, token) for _, request, token in missing),
+                return_exceptions=True,
+            )
     failures = [(key, result) for (key, _, _), result in zip(missing, results)
                 if isinstance(result, BaseException)]
     if failures:

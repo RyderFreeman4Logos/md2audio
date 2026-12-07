@@ -350,3 +350,86 @@ def test_oversized_response_and_unknown_outcome_never_retry(tmp_path, monkeypatc
                 release.set()
 
     asyncio.run(run())
+
+
+def test_slow_cache_publication_does_not_block_other_responses(tmp_path, monkeypatch):
+    import threading
+
+    import md2audio_speech
+
+    monkeypatch.setenv("MD2AUDIO_TEST_TOKEN", "synthetic-token")
+    publishing_first = threading.Event()
+    published_second = threading.Event()
+    original_store = md2audio_speech.store_audio
+
+    def store(request, audio, cache, checksum):
+        if request.fields["input"] == "First":
+            publishing_first.set()
+            assert published_second.wait(3), "second response could not finish during first publication"
+        result = original_store(request, audio, cache, checksum)
+        if request.fields["input"] == "Second":
+            published_second.set()
+        return result
+
+    monkeypatch.setattr(md2audio_speech, "store_audio", store)
+
+    async def run():
+        async def handle(request):
+            if (await request.json())["input"] == "Second":
+                assert await asyncio.to_thread(publishing_first.wait, 4)
+            return web.Response(body=wav_bytes(), content_type="audio/wav")
+
+        async with speech_server(handle) as url:
+            provider = provider_config(tmp_path / "providers.toml", url, timeout=2)
+            turns = [preset_request(provider, text, "test-voice", 1) for text in ("First", "Second")]
+            requests = {turn.key: turn for turn in turns}
+            cache = tmp_path / "cache"
+            assert set(await synthesize_requests(requests, tmp_path, cache)) == set(requests)
+            assert len(list(cache.glob("*.json"))) == 2
+
+    asyncio.run(run())
+
+
+def test_cancel_waits_for_active_cache_publication(tmp_path, monkeypatch):
+    import threading
+
+    import md2audio_speech
+
+    monkeypatch.setenv("MD2AUDIO_TEST_TOKEN", "synthetic-token")
+    publishing = threading.Event()
+    release = threading.Event()
+    original_store = md2audio_speech.store_audio
+
+    def store(request, audio, cache, checksum):
+        publishing.set()
+        assert release.wait(8)
+        return original_store(request, audio, cache, checksum)
+
+    monkeypatch.setattr(md2audio_speech, "store_audio", store)
+
+    async def run():
+        async def handle(request):
+            return web.Response(body=wav_bytes(), content_type="audio/wav")
+
+        async with speech_server(handle) as url:
+            provider = provider_config(tmp_path / "providers.toml", url)
+            turn = preset_request(provider, "Complete response", "test-voice", 1)
+            requests = {turn.key: turn}
+            cache = tmp_path / "cache"
+            task = asyncio.create_task(synthesize_requests(requests, tmp_path, cache))
+            try:
+                assert await asyncio.to_thread(publishing.wait, 5)
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+                assert len(list(cache.glob(".speech-*"))) == 1
+                assert not list(cache.glob("*.json"))
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not list(cache.glob(".speech-*"))
+            monkeypatch.delenv("MD2AUDIO_TEST_TOKEN")
+            assert turn.key in await synthesize_requests(requests, tmp_path, cache)
+
+    asyncio.run(run())
