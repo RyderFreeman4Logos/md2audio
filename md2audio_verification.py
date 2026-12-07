@@ -98,8 +98,8 @@ def load_verification_config(path: Path) -> VerificationConfig:
 def _normalize(text: str) -> str:
     text = unicodedata.normalize("NFC", text).translate(_WIDTH)
     # Preserve punctuation within identifiers and numbers, as well as signs, slashes and units.
-    text = re.sub(r"(?<!\w)\.|\.(?!\w)|(?<![0-9]),|,(?![0-9])|[。！？!?、「」『』]|(?<![0-9])[\"“”]", " ", text)
-    text = re.sub(r"(?<!\w)[A-Z][a-z]+", lambda match: match[0].lower(), text)
+    text = re.sub(r"(?<!\w)\.(?![0-9])|\.(?!\w)|(?<![0-9]),|,(?![0-9])|[。、「」『』]|(?<![0-9])!(?!=)", " ", text)
+    text = re.sub(r"(?<!\w)[A-Z][a-z]{2,}(?!\w)", lambda match: match[0].lower(), text)
     text = " ".join(text.split())
     return re.sub(rf"(?<={_HAN}) +| +(?={_HAN})", "", text)
 
@@ -203,11 +203,11 @@ async def _post(audio: bytes, language: str, token: str) -> tuple[int, dict, obj
             async for block in response.content.iter_chunked(65536):
                 data.extend(block)
                 if len(data) > MAX_RESPONSE:
-                    raise SpeechError("Groq transcription exceeds the response limit")
+                    return response.status, quota, None
             try:
                 return response.status, quota, json.loads(data)
             except (ValueError, RecursionError):
-                raise SpeechError("Groq did not return JSON transcription data") from None
+                return response.status, quota, None
 
 
 def _transcribe(audio: bytes, language: str, token: str) -> tuple[int, dict, object]:
@@ -254,7 +254,8 @@ class GroqVerifier:
                 with db:
                     db.execute("""CREATE TABLE IF NOT EXISTS attempts (
                         id INTEGER PRIMARY KEY, job TEXT, cache_key TEXT, sent REAL, audio REAL,
-                        reserved INTEGER, outcome TEXT, resume REAL, response TEXT
+                        reserved INTEGER, outcome TEXT, resume REAL, response TEXT,
+                        reported_audio REAL
                     )""")
                     db.execute("CREATE INDEX IF NOT EXISTS attempt_cache ON attempts (cache_key, outcome)")
                     db.execute("CREATE INDEX IF NOT EXISTS attempt_sent ON attempts (sent)")
@@ -353,16 +354,13 @@ class GroqVerifier:
                                  (job, cache_key, now, seconds, reserved, now + 86400)).lastrowid
         try:
             status, headers, data = self.transcribe(candidate, language, token)
-        except SpeechError:
-            with db:
-                db.execute("UPDATE attempts SET outcome = 'failed', resume = NULL WHERE id = ?", (attempt,))
-            raise
         except (aiohttp.ClientError, OSError, TimeoutError, UnicodeError, ValueError):
             raise VerificationDeferred("groq_transport_outcome_unknown", now + 86400) from None
         reset = None
         if status == 429 or headers.get("x-ratelimit-remaining-requests") == "0":
             reset = time.time() + _reset_delay(headers, time.time())
         receipt = None
+        reported_audio = None
         try:
             if status == 429:
                 raise VerificationDeferred("groq_rate_limited", reset)
@@ -372,22 +370,25 @@ class GroqVerifier:
             revision = headers.get("x-model-revision")
             if revision is not None and not re.fullmatch(r"[!-~]{1,256}", revision):
                 raise SpeechError("Groq returned an invalid model revision")
+            reported_audio = data.get("duration")
             receipt = {"identity": identity, "model_revision": revision, "response": data}
             return {**receipt, "cached": False}
         finally:
             outcome = "ok" if receipt is not None else "rate_limited" if status == 429 else "failed"
             with db:
-                db.execute("UPDATE attempts SET outcome = ?, resume = ?, response = ? WHERE id = ?",
+                db.execute("UPDATE attempts SET outcome = ?, resume = ?, response = ?, reported_audio = ? WHERE id = ?",
                            (outcome, reset, canonical_json(receipt).decode() if receipt and cache_key else None,
-                            attempt))
+                            reported_audio, attempt))
 
     def usage(self, job: str) -> dict:
         """Report cumulative local reservations for this job, including unknown outcomes."""
         with self._ledger() as db:
-            rows = db.execute("SELECT audio, reserved, outcome, cache_key FROM attempts WHERE job = ?",
+            rows = db.execute("SELECT audio, reserved, outcome, cache_key, reported_audio FROM attempts WHERE job = ?",
                               (job,)).fetchall()
         keys = [row[3] for row in rows if row[3] is not None]
-        return {"requests": len(rows), "audio_seconds": sum(row[0] for row in rows),
+        reported = [row[4] for row in rows if row[4] is not None]
+        return {"requests": len(rows), "reported_audio_seconds": sum(reported) if reported else None,
+                "requests_with_reported_audio_seconds": len(reported), "audio_seconds": sum(row[0] for row in rows),
                 "estimated_billed_audio_seconds": sum(row[1] for row in rows),
                 "rate_limited": sum(row[2] == "rate_limited" for row in rows),
                 "unknown_outcomes": sum(row[2] == "in_flight" for row in rows),

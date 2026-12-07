@@ -29,6 +29,12 @@ def config_file(tmp_path, extra=""):
     ("OpenAI v2.5", "OpenAI v25", "en", False),
     ("The dose is -5 mg.", "The dose is 5 mg.", "en", False),
     ("8 mg", "8 g", "en", False),
+    ("take .5 mg", "take 5 mg", "en", False),
+    ("5!", "5", "en", False),
+    ("8 Mg", "8 mg", "en", False),
+    ('8 "', "8", "en", False),
+    ("８ mg。", "8 mg.", "en", True),
+    ("Can you stay?", "Can you stay.", "en", False),
     ("do not open", "do open", "en", False),
     ("read the note", "read the the note", "en", False),
     ("碼頭", "码头", "zh", False),
@@ -99,7 +105,7 @@ def test_budget_rate_limit_resume_and_offline_replay(tmp_path, monkeypatch):
     usage = restart().usage("job")
     assert usage["requests"] == 4
     assert usage["estimated_billed_audio_seconds"] == 40
-    assert usage["audio_seconds"] == .4
+    assert usage["audio_seconds"] == .4 and usage["reported_audio_seconds"] == pytest.approx(.3)
     assert usage["rate_limited"] == 1 and usage["actual_charges"] is None
 
 
@@ -167,3 +173,29 @@ def test_groq_http_boundary(monkeypatch):
     assert asyncio.run(verifier._post(candidate, "zh", "synthetic")) == (
         200, {"x-ratelimit-remaining-requests": "7"}, {"text": "mock"},
     )
+
+
+def test_malformed_response_still_honors_request_quota_reset(tmp_path, monkeypatch):
+    cfg = verifier.load_verification_config(config_file(tmp_path, 'api_key_env = "SYNTHETIC_ASR_KEY"\n'))
+    monkeypatch.setenv(cfg.api_key_env, "synthetic")
+    now = [10_000.]
+    monkeypatch.setattr(verifier.time, "time", lambda: now[0])
+    path = tmp_path / "candidate.wav"
+    path.write_bytes(wav_bytes(240))
+    calls = []
+
+    def post(*args):
+        calls.append(1)
+        return 200, {"x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "4m2s"}, None
+
+    def check():
+        instance = verifier.GroqVerifier(cfg, tmp_path / "state", transcribe=post)
+        return instance.check("job", {"id": "a"}, verify_wav(path, 24000), digest_file(path), "zh",
+                              use_cache=True, offline=False)
+
+    with pytest.raises(SpeechError, match="invalid transcription"):
+        check()
+    with pytest.raises(verifier.VerificationDeferred, match="cooldown") as deferred:
+        check()
+    assert deferred.value.resume_at == 10_242
+    assert calls == [1]

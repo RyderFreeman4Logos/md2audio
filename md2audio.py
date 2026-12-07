@@ -947,6 +947,19 @@ def _cmd_synth(args) -> None:
                 from md2audio_segments import load_plan, render_plan
                 plan = load_plan(plan_path, args.provider_config)
                 out = args.output or Path.home() / "w" / f"{plan_path.stem}.mp3"
+                if getattr(args, "verify", False):
+                    import json
+                    from md2audio_verification import load_verification_config
+                    from md2audio_verified_plan import EXIT_CODES, render_verified_plan
+
+                    report = render_verified_plan(
+                        plan, out, args.verification_report, load_verification_config(args.verification_config),
+                        use_cache=not args.no_cache, offline=args.verify_offline,
+                        retries=args.max_verification_retries,
+                    )
+                    print(json.dumps({key: report[key] for key in ("schema", "status", "job_sha256", "reason",
+                                                                     "resume_after_unix", "output")}))
+                    sys.exit(EXIT_CODES[report["status"]])
                 bounds = render_plan(plan, out, use_cache=not args.no_cache)
                 _external_extras(args, out, bounds)
                 print(f"Saved:  {out}")
@@ -1162,7 +1175,7 @@ def _external_json(args) -> None:
 
 
 def main() -> None:
-    _commands = {"synth", "bundle", "capabilities", "plan", "voices"}
+    _commands = {"synth", "bundle", "capabilities", "plan", "voices", "verify-report"}
     if len(sys.argv) > 1 and sys.argv[1] not in _commands | {"-h", "--help"}:
         sys.argv.insert(1, "synth")
 
@@ -1175,6 +1188,16 @@ def main() -> None:
     sp = sub.add_parser("synth", help="Synthesize audio (default when omitted)")
     _add_common(sp, input_optional=True)
     _add_external(sp)
+    verification = sp.add_argument_group("Segment-plan verification")
+    verification.add_argument("--verify", action="store_true", help="Verify synthesized speech with Groq ASR")
+    verification.add_argument("--free-tier-only", action="store_true",
+                              help="Require an externally assured free Groq account and local quotas")
+    verification.add_argument("--verification-config", type=Path, help="TOML for opt-in speech verification")
+    verification.add_argument("--verification-report", type=Path, help="Private JSON verification report")
+    verification.add_argument("--max-verification-retries", type=int,
+                              help="Extra synthesis candidates per mismatching segment (default: 2)")
+    verification.add_argument("--verify-offline", action="store_true",
+                              help="Replay cached native and ASR evidence without provider requests")
     g = sp.add_argument_group("Extras")
     g.add_argument("--srt", action="store_true", help="Also generate SRT subtitles")
     g.add_argument("--video", action="store_true", help="Also generate MP4 video")
@@ -1193,7 +1216,28 @@ def main() -> None:
     vp.add_argument("--speaker-config", type=Path, required=True)
     vp.add_argument("--json", action="store_true", help="Output JSON (default)")
 
+    vr = sub.add_parser("verify-report", help="Validate an ASR-consistent report and MP3 offline")
+    vr.add_argument("--segment-plan", type=Path, required=True)
+    vr.add_argument("--provider-config", type=Path, required=True)
+    vr.add_argument("--verification-config", type=Path, required=True)
+    vr.add_argument("--verification-report", type=Path, required=True)
+    vr.add_argument("-o", "--output", type=Path, required=True)
+
     args = top.parse_args()
+    if args.command == "verify-report":
+        import json
+        from md2audio_segments import load_plan
+        from md2audio_verification import load_verification_config
+        from md2audio_verified_plan import validate_report
+
+        try:
+            result = validate_report(load_plan(args.segment_plan, args.provider_config), args.output,
+                                     args.verification_report, load_verification_config(args.verification_config))
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps(result))
+        return
     if args.command == "plan":
         if args.output is not None:
             top.error("plan previews do not accept --output")
@@ -1203,6 +1247,22 @@ def main() -> None:
         return
 
     if args.command == "synth":
+        if args.verify:
+            from md2audio_verified_plan import MAX_RETRIES
+
+            if not (args.segment_plan and args.free_tier_only and args.verification_config and args.verification_report):
+                top.error("--verify requires --segment-plan, --free-tier-only, --verification-config and --verification-report")
+            if args.srt or args.video:
+                top.error("Verified segment-plan output does not support --srt or --video")
+            if args.verify_offline and args.no_cache:
+                top.error("--verify-offline conflicts with --no-cache")
+            if args.max_verification_retries is None:
+                args.max_verification_retries = 2
+            if not 0 <= args.max_verification_retries <= MAX_RETRIES:
+                top.error(f"--max-verification-retries must be in 0..{MAX_RETRIES}")
+        elif (args.free_tier_only or args.verification_config or args.verification_report or args.verify_offline
+              or args.max_verification_retries is not None):
+            top.error("Verification options require --verify")
         if any((args.segment_plan, args.provider_config, args.provider is not None)):
             _validate_external_args(args, top)
             _cmd_synth(args)
