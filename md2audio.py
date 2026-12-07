@@ -875,8 +875,55 @@ def _local_model_for_input(args, text: str) -> Path:
 # Subcommands
 # ---------------------------------------------------------------------------
 
+def _external_preset(args) -> None:
+    from md2audio_speech import load_provider_speakers, load_providers, render_presets
+
+    providers = load_providers(args.provider_config)
+    if args.multi_speaker:
+        bindings = load_provider_speakers(args.speaker_config)
+        out, turns = _resolve_dialogue(args)
+        if all(provider == "edge" for provider, _ in bindings.values()):
+            # Use the existing Edge-only path and its fast MP3 assembly.
+            selected = {turn.speaker: bindings[turn.speaker][1] for turn in turns
+                        if turn.speaker in bindings}
+            voices = fetch_voices()
+            voice_map = resolve_config_voice_map([turn.speaker for turn in turns], selected, voices)
+            bounds = synthesize_dialogue(turns, voice_map, args.speed, out, use_cache=not args.no_cache)
+            _external_extras(args, out, bounds)
+            return
+        edge = {turn.speaker: bindings[turn.speaker][1] for turn in turns
+                if turn.speaker in bindings and bindings[turn.speaker][0] == "edge"}
+        if edge:
+            resolve_config_voice_map(list(edge), edge, fetch_voices())
+    else:
+        out, text = _resolve(args)
+        turns = [DialogueTurn("voice", text)]
+        bindings = {"voice": (args.provider, args.voice)}
+
+    def render_edge(turn, voice, output):
+        return synthesize_dialogue([turn], {turn.speaker: voice}, args.speed, output,
+                                   use_cache=not args.no_cache)
+
+    bounds = render_presets(turns, bindings, providers, args.speed, out, use_cache=not args.no_cache,
+                            render_edge=render_edge)
+    _external_extras(args, out, bounds)
+
+
+def _external_extras(args, out: Path, bounds: list[dict]) -> None:
+    srt = _write_srt(out.with_suffix(".srt"), build_quality_srt(bounds)) if args.srt else None
+    if args.video:
+        generate_video(out, out.with_suffix(".mp4"), srt)
+
+
 def _cmd_synth(args) -> None:
     """Synthesize audio, with optional SRT and video."""
+    if getattr(args, "provider_config", None) is not None:
+        try:
+            _external_preset(args)
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
     if args.multi_speaker:
         try:
             out, turns, voice_map = _prepare_multi_speaker(args)
@@ -1047,6 +1094,8 @@ def main() -> None:
 
     sp = sub.add_parser("synth", help="Synthesize audio (default when omitted)")
     _add_common(sp)
+    sp.add_argument("--provider-config", type=Path, help="TOML configuration for external speech providers")
+    sp.add_argument("--provider", help="Configured external provider for single-voice synthesis")
     g = sp.add_argument_group("Extras")
     g.add_argument("--srt", action="store_true", help="Also generate SRT subtitles")
     g.add_argument("--video", action="store_true", help="Also generate MP4 video")
@@ -1055,7 +1104,20 @@ def main() -> None:
     _add_common(bp)
 
     args = top.parse_args()
-    if args.command is not None:
+    if args.command == "synth" and (args.provider_config is not None or args.provider is not None):
+        if args.provider_config is None or args.local_tts:
+            top.error("external speech requires --provider-config and conflicts with --local-tts")
+        if args.multi_speaker:
+            if args.speaker_config is None or args.provider is not None:
+                top.error("external dialogue requires --speaker-config and conflicts with --provider")
+            _validate_multi_speaker_args(args, top)
+        elif not args.provider or args.provider == "edge" or not args.voice:
+            top.error("external preset speech requires a configured --provider and --voice")
+        elif any((args.speaker_config, args.speaker_gender, args.speaker_locale,
+                  args.speaker_language, args.seed is not None)):
+            top.error("speaker selectors require --multi-speaker")
+        _validate_local_tts_args(args, top)
+    elif args.command is not None:
         _validate_local_tts_args(args, top)
         _validate_multi_speaker_args(args, top)
     if args.command == "synth":
