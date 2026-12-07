@@ -1,4 +1,4 @@
-"""Strict verification and publication for ordered reference-conditioned plans."""
+"""Strict verification and publication for ordered speech from either adapter."""
 
 from __future__ import annotations
 
@@ -13,13 +13,14 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
+import md2audio_edge as edge
 from md2audio_segments import Plan, _bad_constant, _json_object, _prepare
 from md2audio_speech import (
     SHA256, Audio, SpeechError, SpeechRequest, assemble_audio, cache_directory, cached_audio,
     canonical_json, convert_audio, digest_bytes, digest_file, require_ffmpeg, synthesize_requests, verify_wav,
 )
 from md2audio_verification import (
-    ENDPOINT, MAX_TRANSCRIPT, OPTIONS, POLICY, REPORT_SCHEMA, GroqVerifier, VerificationConfig,
+    EDGE_POLICY, ENDPOINT, MAX_TRANSCRIPT, OPTIONS, POLICY, REPORT_SCHEMA, GroqVerifier, VerificationConfig,
     VerificationDeferred, compare_text,
 )
 
@@ -35,21 +36,40 @@ def _hash(value) -> str:
     return digest_bytes(canonical_json(value))
 
 
-def _identities(plan: Plan, requests: list[SpeechRequest], config: VerificationConfig) -> tuple[dict, list[dict]]:
+def _prepare_job(plan: Plan | edge.EdgePlan, work: Path, ffmpeg: str, config: VerificationConfig):
+    if isinstance(plan, edge.EdgePlan):
+        requests = plan.requests
+        ids = [request.context["id"] for request in requests]
+        provider = requests[0].provider
+        file_binding = {"input_file_sha256": plan.input_file_sha256}
+        mode = {"synthesis_mode": edge.MODE, "voice_map": plan.voice_map, **file_binding}
+        tts = {"provider": provider.name, "model": provider.model, "model_revision": None,
+               "client": "edge-tts", "client_version": requests[0].context["client_version"]}
+        languages = plan.languages
+        language = next(iter(languages)) if len(languages) == 1 else None
+        policy = EDGE_POLICY
+    else:
+        requests = _prepare(plan, work, ffmpeg)
+        ids = [segment.id for segment in plan.segments]
+        file_binding = {"plan_file_sha256": plan.file_sha256}
+        mode = {}
+        tts = {"provider": plan.provider.name, "model": plan.provider.model,
+               "model_revision": plan.provider.model_revision}
+        language = plan.language
+        policy = POLICY
     segments = [
-        {"id": segment.id, "text_sha256": digest_bytes(request.fields["input"].encode("utf-8")),
+        {"id": identifier, "text_sha256": digest_bytes(request.fields["input"].encode("utf-8")),
          "request_key": request.key}
-        for segment, request in zip(plan.segments, requests, strict=True)
+        for identifier, request in zip(ids, requests, strict=True)
     ]
     manifest = {"plan_sha256": _hash(segments),
                 "text_sha256": _hash([[item["id"], request.fields["input"]]
                                       for item, request in zip(segments, requests, strict=True)]),
-                "tts": {"provider": plan.provider.name, "model": plan.provider.model,
-                        "model_revision": plan.provider.model_revision},
+                "tts": tts,
                 "asr": {"provider": "groq", "endpoint": ENDPOINT, "options": OPTIONS,
-                        "language": plan.language, "authorization_namespace": config.authorization_namespace},
-                "policy": POLICY}
-    return {**manifest, "job_sha256": _hash(manifest)}, segments
+                        "language": language, "authorization_namespace": config.authorization_namespace},
+                "policy": policy, **mode}
+    return requests, {**manifest, "job_sha256": _hash(manifest)}, segments, file_binding
 
 
 def _retry_request(request: SpeechRequest, segment_id: str, attempt: int) -> SpeechRequest:
@@ -133,6 +153,13 @@ def _metrics(segments: list[dict]) -> dict:
     return result
 
 
+def _comparison_options(manifest: dict, request: SpeechRequest) -> tuple[str, str | None]:
+    if manifest.get("synthesis_mode") == edge.MODE:
+        source = request.context["source"]
+        return source["asr_language"], source["locale"]
+    return manifest["asr"]["language"], None
+
+
 def _validate(report: dict, output: Path, manifest: dict, segments: list[dict],
               requests: list[SpeechRequest]) -> None:
     """Reconcile the report with the exact plan, selected evidence and existing output."""
@@ -150,15 +177,27 @@ def _validate(report: dict, output: Path, manifest: dict, segments: list[dict],
             if type(index) is not int or not 0 <= index <= MAX_RETRIES or len(record["candidates"]) != index + 1:
                 raise ValueError
             for attempt, candidate in enumerate(record["candidates"]):
-                if (candidate["status"] != (VERIFIED if attempt == index else "lexical_mismatch")
-                        or candidate["attempt"] != attempt or candidate["tts_request_key"]
+                if (candidate["attempt"] != attempt or candidate["tts_request_key"]
                         != _retry_request(request, entry["id"], attempt).key
-                        or not SHA256.fullmatch(candidate["audio_sha256"])
-                        or type(candidate["frames"]) is not int or candidate["frames"] <= 0
-                        or candidate["sample_rate"] != request.provider.sample_rate
+                        or candidate["sample_rate"] != request.provider.sample_rate):
+                    raise ValueError
+                frames = candidate["frames"]
+                if frames is not None and (type(frames) is not int or frames <= 0):
+                    raise ValueError
+                if frames is None and candidate["audio_sha256"] is not None:
+                    raise ValueError
+                if frames is not None and not SHA256.fullmatch(candidate["audio_sha256"]):
+                    raise ValueError
+                if manifest.get("synthesis_mode") == edge.MODE and not edge.validate_evidence(
+                        _retry_request(request, entry["id"], attempt), candidate):
+                    if attempt == index or candidate["status"] != "edge_candidate_rejected":
+                        raise ValueError
+                    continue
+                if (frames is None or candidate["status"] != (VERIFIED if attempt == index else "lexical_mismatch")
                         or len(candidate["heard_text"]) > MAX_TRANSCRIPT):
                     raise ValueError
-                evidence = compare_text(record["expected_text"], candidate["heard_text"], manifest["asr"]["language"])
+                language, locale = _comparison_options(manifest, request)
+                evidence = compare_text(record["expected_text"], candidate["heard_text"], language, locale=locale)
                 if (evidence != candidate["comparison"] or evidence["match"] != (attempt == index)):
                     raise ValueError
             if record["selected_audio_sha256"] != candidate["audio_sha256"]:
@@ -173,7 +212,7 @@ def _validate(report: dict, output: Path, manifest: dict, segments: list[dict],
                 or not stat.S_ISREG(output.lstat().st_mode)
                 or artifact["sha256"] != digest_file(output)):
             raise ValueError
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OSError):
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OSError, SpeechError):
         raise SpeechError("Verification report, selected candidates or output digest did not validate") from None
 
 
@@ -183,58 +222,68 @@ def _check_mp3(output: Path, decoded: Path, frames: int, ffmpeg: str) -> None:
         raise SpeechError("Verified MP3 decoded duration differs from selected speech")
 
 
-def validate_report(plan: Plan, output: Path, path: Path, config: VerificationConfig) -> dict:
+def validate_report(plan: Plan | edge.EdgePlan, output: Path, path: Path, config: VerificationConfig) -> dict:
     """Validate a verified report and its output offline against the supplied plan."""
     report = _read_report(path)
     if report is None:
         raise SpeechError("Verification report is missing")
-    if report.get("plan_file_sha256") != plan.file_sha256:
-        raise SpeechError("Verification report does not bind these exact segment-plan file bytes")
     with tempfile.TemporaryDirectory(prefix="md2audio-report-") as directory:
         work = Path(directory)
         ffmpeg = require_ffmpeg()
-        requests = _prepare(plan, work, ffmpeg)
-        manifest, segments = _identities(plan, requests, config)
+        requests, manifest, segments, file_binding = _prepare_job(plan, work, ffmpeg, config)
+        if any(report.get(key) != value for key, value in file_binding.items()):
+            raise SpeechError("Verification report does not bind these exact input file bytes")
         _validate(report, output, manifest, segments, requests)
         _check_mp3(output, work / "decoded.pcm", report["output"]["frames"], ffmpeg)
-    return {key: report[key] for key in ("schema", "status", "plan_sha256", "plan_file_sha256", "text_sha256",
-                                        "candidate_sha256", "output")}
+    keys = ("schema", "status", "plan_sha256", "text_sha256", "candidate_sha256", "output", *file_binding)
+    if isinstance(plan, edge.EdgePlan):
+        keys += ("synthesis_mode", "voice_map")
+    return {key: report[key] for key in keys}
 
 
-def _verify_segments(plan: Plan, requests: list[SpeechRequest], report: dict, verifier: GroqVerifier,
-                     cache: Path | None, offline: bool, retries: int, work: Path) -> list[tuple]:
-    reference_hashes = {request.context[key] for request in requests
-                        for key in ("original_reference_sha256", "wire_reference_sha256")}
-    primary = _native(requests, work, cache, offline)
+def _verify_segments(requests: list[SpeechRequest], report: dict, verifier: GroqVerifier,
+                     cache: Path | None, offline: bool, retries: int, work: Path, ffmpeg: str) -> list[tuple]:
+    is_edge = report.get("synthesis_mode") == edge.MODE
+    reference_hashes = set() if is_edge else {request.context[key] for request in requests
+                                             for key in ("original_reference_sha256", "wire_reference_sha256")}
+    primary = {} if is_edge else _native(requests, work, cache, offline)
     ordered = []
     offset = 0
     for index, (request, item) in enumerate(zip(requests, report["segments"], strict=True)):
         item["status"] = "failed"  # Any exception before the verdict belongs to this segment.
-        if request.key not in primary:
-            raise VerificationDeferred("offline_synthesis_cache_miss")
-        current = primary[request.key]
+        language, locale = _comparison_options(report, request)
         snapshot = work / f"selected-{index}.wav"
         best = None
         for attempt in range(retries + 1):
             retry = _retry_request(request, item["id"], attempt)
-            if attempt:
-                current = _native([retry], work, cache, offline).get(retry.key)
+            candidate = {"attempt": attempt, "tts_request_key": retry.key, "sample_rate": request.provider.sample_rate}
+            if is_edge:
+                edge_cache = verifier.directory / "edge-candidates-v1" if cache is not None else None
+                current, boundary = edge.candidate(retry, work, edge_cache, offline, ffmpeg)
+                candidate["edge_boundary"] = boundary
+                if not edge.admits_asr(boundary):
+                    candidate.update(status="edge_candidate_rejected", frames=current.frames if current else None,
+                                     audio_sha256=digest_file(current.path) if current else None)
+                    item["candidates"].append(candidate)
+                    continue
+            else:
+                current = (_native([retry], work, cache, offline) if attempt else primary).get(retry.key)
                 if current is None:
-                    raise VerificationDeferred("offline_resynthesis_cache_miss")
+                    raise VerificationDeferred("offline_resynthesis_cache_miss" if attempt else
+                                               "offline_synthesis_cache_miss")
             if current.path.stat().st_size > verifier.config.max_upload_bytes:
                 raise SpeechError("Candidate exceeds the Groq upload limit")
             shutil.copyfile(current.path, snapshot)
             audio = verify_wav(snapshot, request.provider.sample_rate)
             checksum = digest_file(snapshot)
-            candidate = {"attempt": attempt, "tts_request_key": retry.key, "audio_sha256": checksum,
-                         "frames": audio.frames, "sample_rate": audio.rate, "status": "pending_asr"}
+            candidate.update(audio_sha256=checksum, frames=audio.frames, status="pending_asr")
             item["candidates"].append(candidate)
             if checksum in reference_hashes:
                 raise SpeechError("Synthesized candidate matches an original reference")
             receipt = verifier.check(report["job_sha256"], {key: item[key] for key in ("id", "request_key", "text_sha256")},
-                                     audio, checksum, plan.language, use_cache=cache is not None, offline=offline)
+                                     audio, checksum, language, use_cache=cache is not None, offline=offline)
             raw = receipt["response"]
-            comparison = compare_text(item["expected_text"], raw["text"], plan.language)
+            comparison = compare_text(item["expected_text"], raw["text"], language, locale=locale)
             candidate.update(status=VERIFIED if comparison["match"] else "lexical_mismatch", heard_text=raw["text"], comparison=comparison, model_revision=receipt["model_revision"],
                              asr_seconds=raw.get("duration"), asr_cached=receipt["cached"],
                              timestamps=[{key: segment[key] for key in ("start", "end", "text", "avg_logprob",
@@ -254,12 +303,12 @@ def _verify_segments(plan: Plan, requests: list[SpeechRequest], report: dict, ve
     return ordered
 
 
-def render_verified_plan(plan: Plan, output: Path, report_path: Path, config: VerificationConfig,
+def render_verified_plan(plan: Plan | edge.EdgePlan, output: Path, report_path: Path, config: VerificationConfig,
                          *, use_cache: bool, offline: bool, retries: int) -> dict:
     """Verify, resume and publish without ever overwriting an existing destination."""
     if output.suffix.lower() != ".mp3":
         raise SpeechError("Verified output must have an .mp3 extension")
-    if config.api_key_env == plan.provider.bearer_token_env:
+    if isinstance(plan, Plan) and config.api_key_env == plan.provider.bearer_token_env:
         raise SpeechError("Groq ASR and TTS credentials must use separate environment variables")
     if not 0 <= retries <= MAX_RETRIES or (offline and not use_cache):
         raise SpeechError("Invalid verification retry or cache options")
@@ -282,8 +331,7 @@ def render_verified_plan(plan: Plan, output: Path, report_path: Path, config: Ve
             except BlockingIOError:
                 raise SpeechError("Verification output or report is already in use") from None
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".verification-", dir=output.parent)))
-        requests = _prepare(plan, work, ffmpeg)
-        manifest, identities = _identities(plan, requests, config)
+        requests, manifest, identities, file_binding = _prepare_job(plan, work, ffmpeg, config)
         previous = _read_report(report_path)
         existing = os.path.lexists(output)
         if existing and not stat.S_ISREG(output.lstat().st_mode):
@@ -296,14 +344,14 @@ def render_verified_plan(plan: Plan, output: Path, report_path: Path, config: Ve
                 if not use_cache:
                     raise SpeechError("An established verified result cannot be replaced with --no-cache")
                 _validate(previous, output, manifest, identities, requests)
-                if previous.get("plan_file_sha256") != plan.file_sha256:
-                    previous["plan_file_sha256"] = plan.file_sha256
+                if any(previous.get(key) != value for key, value in file_binding.items()):
+                    previous.update(file_binding)
                     _write_report(report_path, previous, replace_previous=True)
                 return previous
         if existing and not offline:
             raise SpeechError("Existing output requires its validated report or offline recovery")
 
-        report = {"schema": REPORT_SCHEMA, **manifest, "plan_file_sha256": plan.file_sha256,
+        report = {"schema": REPORT_SCHEMA, **manifest, **file_binding,
                   "destination": str(output), "mode": "strict",
                   "max_verification_retries": retries,
                   "segments": [{**identity, "expected_text": request.fields["input"],
@@ -311,13 +359,16 @@ def render_verified_plan(plan: Plan, output: Path, report_path: Path, config: Ve
                                for identity, request in zip(identities, requests, strict=True)],
                   "output": None, "candidate_sha256": None, "reason": None, "resume_after_unix": None}
         try:
-            ordered = _verify_segments(plan, requests, report, verifier, native_cache if use_cache else None,
-                                       offline, retries, work)
+            ordered = _verify_segments(requests, report, verifier, native_cache if use_cache else None,
+                                       offline, retries, work, ffmpeg)
             if len(ordered) != len(identities):
-                report.update(status="unresolved", reason="lexical_mismatch")
+                rejected = any(item["status"] == "unresolved" and item.get("selected_attempt") is None
+                               for item in report["segments"])
+                report.update(status="unresolved", reason="edge_candidate_rejected" if rejected else "lexical_mismatch")
             else:
                 pending = work / "verified.mp3"
-                assemble_audio(ordered, pending, work, ffmpeg, comment="Reference-conditioned translated speech")
+                comment = "Edge preset speech" if isinstance(plan, edge.EdgePlan) else "Reference-conditioned translated speech"
+                assemble_audio(ordered, pending, work, ffmpeg, comment=comment)
                 rate = requests[0].provider.sample_rate
                 frames = sum(audio.frames for _, audio, _ in ordered)
                 _check_mp3(pending, work / "combined.pcm", frames, ffmpeg)

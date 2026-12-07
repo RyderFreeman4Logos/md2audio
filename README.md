@@ -1,8 +1,31 @@
 # md2audio
 
 `md2audio` converts Markdown or plain text into an MP3 with optional SRT
-subtitles and waveform video. Edge TTS is the default; offline VITS synthesis
-through sherpa-onnx is available only when explicitly selected.
+subtitles and waveform video. Microsoft Edge preset voices are the default.
+Offline VITS and reference-conditioned synthesis require explicit selection.
+
+## Fidelity-first speech
+
+As of December 2026, we have not found reliable evidence of consistently better
+content fidelity than Edge for our long-form Mandarin reading workflow.
+We prefer free Edge preset voices and put content accuracy ahead of voice
+similarity, expressiveness, and throughput. Edge can still omit, repeat,
+or mispronounce text. Reference-conditioned voice cloning is opt-in.
+For faithful reading, use [strict speech verification](#verify-synthesized-speech-with-groq-asr).
+TTS creates speech. Independent ASR transcribes the generated speech to check it.
+
+- CN-NewsTTS Bench tested 992 difficult written targets. Azure Speech had
+  750 correct, 0 wrong, and 242 unknown. Doubao had 872 correct, 34 wrong, and
+  86 unknown. Azure led among resolved targets. Doubao led when unknowns
+  counted in the denominator. The benchmark tested Azure Speech. Edge's
+  backend and model identity are unconfirmed. [June 2026 results](https://github.com/Jayden-X-L/cn-news-tts-bench/blob/main/README.en.md)
+- A Japanese dubbing study reported CER of 0.030 for a fixed Edge voice
+  and 0.215 for GPT-SoVITS v3. The GPT-SoVITS average covers the six speakers
+  with usable synthesis. The study evaluates Japanese dubbing and includes
+  no Qwen model. [Dubbing study, Table 5](https://www.mdpi.com/2078-2489/17/10/1044)
+- Qwen reports Base results under its own test conditions. Those results
+  lack a same-condition comparison with our Edge presets. ASR-derived
+  error rates include both recognition and synthesis errors. [Qwen3-TTS evaluation](https://github.com/QwenLM/Qwen3-TTS#evaluation)
 
 ```bash
 uv sync --extra dev
@@ -393,19 +416,18 @@ attempts within the deadline and honors `Retry-After`. Rerun to resume after a
 transport error with an unknown server outcome. External SRT cues use measured
 segment durations. They do not provide provider word timestamps.
 
-### Verify synthesized segment plans with Groq ASR
+## Verify synthesized speech with Groq ASR
 
-Use strict verification to check synthesized Qwen Base segments before
-publishing an MP3. Obtain permission to send the generated speech, including
-cloned voices, to Groq. The verifier sends one generated WAV per request to
-[Groq speech-to-text](https://console.groq.com/docs/speech-to-text). It uses
-`whisper-large-v3` transcription, the plan's ISO 639-1 target language (`zh`
-or `en`), and `verbose_json` segment timestamps. It sends no expected text,
-glossary, prompt, or reference clip. Groq ASR is independent of the configured
-TTS service. The ASR model ID is recorded, and the server revision is
-recorded when supplied. Review [Groq's data controls](https://console.groq.com/docs/your-data)
-before use. Keep reports and caches private because they include transcripts
-and can identify speakers or reveal episode content.
+Use strict verification for Edge preset speech or an explicit reference
+segment plan. Obtain permission to send the generated speech to Groq.
+The verifier sends one generated WAV per request. It uses `whisper-large-v3`
+transcription, a language hint from the Edge voice locale or plan, and
+`verbose_json` segment timestamps. The request excludes expected text,
+glossaries, prompts, and reference clips. The report records the ASR model
+and any revision supplied by the server. [Groq speech-to-text](https://console.groq.com/docs/speech-to-text)
+
+Review the provider's data controls before use. Keep reports and caches
+private because they contain episode text or speech. [Groq data controls](https://console.groq.com/docs/your-data)
 
 Before setting `free_account_confirmed = true`, confirm that the credential
 belongs to an actual Free Plan organization or has external controls that
@@ -428,8 +450,56 @@ max_upload_bytes = 25000000
 
 The optional `api_key_env` names an environment variable and defaults to
 `GROQ_API_KEY`. Supply the value to the opted-in process through its
-environment. Use a separate variable for TTS. Config files contain no
-credentials, and md2audio does not load environment files.
+environment. For reference-conditioned TTS, use a separate variable.
+Config files contain no credentials. md2audio does not load environment files.
+
+### Verify Edge presets
+
+Use the same text processing options as ordinary synthesis. For dialogue,
+use a TOML speaker config that pins each voice. The verifier uses the
+supplied mapping without a network voice-list lookup.
+
+~~~sh
+md2audio synth --no-strip --voice zh-TW-HsiaoChenNeural script.md \
+  --verify --free-tier-only --verification-config verification.toml \
+  --verification-report private/report.json -o verified.mp3
+
+md2audio synth --no-strip --multi-speaker --speaker-config speakers.toml dialogue.md \
+  --verify --free-tier-only --verification-config verification.toml \
+  --verification-report private/dialogue.json -o dialogue.verified.mp3
+
+md2audio verify-report --no-strip --voice zh-TW-HsiaoChenNeural script.md \
+  --verification-config verification.toml --verification-report private/report.json \
+  -o verified.mp3
+~~~
+
+For dialogue validation, pass `--multi-speaker --speaker-config speakers.toml`
+and the dialogue file. Use the same speed and preprocessing flags. If you
+swap voices, use a fresh output and report for the changed mapping.
+
+The verifier divides long turns at phrase or word breaks. It sends up to
+1,024 escaped UTF-8 bytes per Edge request. A long span without a suitable
+break stops before synthesis. Edge candidates must decode as complete
+24 kHz mono speech. When the client exposes boundary selection, the verifier
+requests `SentenceBoundary`. It checks the type, reported text in order,
+and timing against decoded audio. Missing events, repeated or wrong
+coverage, and invalid timing reject the candidate before upload. A legacy
+client can report an unavailable boundary type. Every selected candidate
+must pass independent ASR.
+Adjacent sentence timings can overlap by up to 50 ms. The verifier still
+requires strictly increasing starts and ends within the decoded audio.
+
+For verified `zh-TW-YunJheNeural`, install the OpenCC CLI on PATH.
+md2audio applies `s2t.json` after input processing and checks the script
+round trip. The report binds the original file bytes and records the
+pre-conversion and effective text. The maintainer observed `NoAudioReceived`
+for both Simplified and Traditional synthetic text with YunJhe on
+`edge-tts` 7.3.1. The explicit Traditional HsiaoChen test succeeded.
+Conversion addresses script handling. Voice availability depends on
+Edge. Choose a different voice explicitly if the selected voice fails.
+[Voice issue and earlier conversion result](https://github.com/RyderFreeman4Logos/md2audio/issues/22)
+
+### Verify synthesized segment plans with Groq ASR
 
 ```sh
 md2audio synth --segment-plan PLAN.json --provider-config providers.toml \
@@ -450,7 +520,10 @@ remaining organization audio seconds. The ledger accounts for this
 installation only. It records attempted requests, measured WAV seconds,
 reserved seconds, and provider-reported duration when present. Actual
 charges are unknown. The verifier uses one configured provider and credential.
-See [Groq rate limits](https://console.groq.com/docs/rate-limits).
+Groq publicly lists 20 requests per minute, 2,000 per day, 7,200 audio
+seconds per hour, and 28,800 per day for free `whisper-large-v3`.
+Those are published ceilings. The account and competing workloads
+determine available quota. [Groq rate limits](https://console.groq.com/docs/rate-limits)
 
 Strict verification compares against the exact text sent to TTS. The v1
 policy applies canonical Unicode normalization, fullwidth ASCII folding,
@@ -458,20 +531,29 @@ whitespace and selected punctuation normalization, and conventional casing
 for capitalized words of at least three letters. It preserves numeric values,
 decimal points, signs, unit symbols, question marks, and negation. It records
 raw and normalized differences, character edit distance, English word edit
-distance, and available ASR timing diagnostics. Chinese WER is unavailable
-in v1. Script conversion, spoken-number/date/unit equivalence and homophones
-remain unresolved when they differ. Short clips, names, and code switching
-can produce Whisper errors. An ASR-consistent result is evidence of lexical
-agreement with Whisper.
+distance, and available ASR timing diagnostics. Chinese WER is unavailable.
+For `zh-CN` and `zh-TW` Edge presets, `md2audio.lexical.edge.v1` also accepts
+an explicit set of script variants and bounded unsigned measurements.
+For example, `三毫克` and `3毫克` can agree. Supported numbers are 0 to 99
+with up to three fractional digits, with the same digits and an explicit
+supported unit. The units are `毫克`, `公克`, `公斤`, `毫升`, `公升`, `公里`,
+and `公分`. Edge comparison records the kind of match and flags changes in
+numeric, unit, negation, and modality tokens for review. Differences in
+signs, negation, units, acronyms, dates, ambiguous script pairs, and
+homophones can remain unresolved. Short clips,
+names, and code switching can produce Whisper errors. An ASR-consistent
+result records lexical agreement with Whisper. It cannot establish that
+the speech is free of errors.
 
-Only a segment with a mismatch is regenerated. Each attempt uses the same
-text, reference, TTS mode, and model revision. The default is two extra
+The verifier regenerates only a segment with a rejected candidate.
+Each attempt uses the same effective text, preset or reference, and
+pinned client or revision. The default is two extra
 synthesis candidates, adjustable with `--max-verification-retries 0..8`.
-The strongest lexical candidate is retained for review. This release uses
-single-segment requests and one ASR model. It supports strict MP3 output.
+The strongest lexical candidate is retained for review. Strict verification
+uses single-segment requests and one ASR model. It supports MP3 output.
 Generate subtitles or video in a separate step if needed.
 
-#### Resume and validate from another application
+### Resume and validate from another application
 
 Read `capabilities --json` for `verification.report_schema`, supported
 modes, and exit codes. A verification run emits a short JSON status to
@@ -486,9 +568,13 @@ Argument or preflight errors can exit before producing a new report.
 | 1 | `failed` | Inspect the report reason or stderr. |
 | 2 | Argument error | Fix the command. |
 
-Rerun the same command and retain the same report and output paths. Native
-WAVs and successful ASR evidence are reused. The ordered plan and saved
-attempts determine the remaining work. Use `--verify-offline` to replay
+Rerun the same command and retain the same report and output paths.
+Native candidates and successful ASR evidence are reused. Edge uses a
+private candidate cache under `verification-v1/edge-candidates-v1`.
+Ordinary output and legacy dialogue cache entries remain usable with
+ordinary synthesis. They lack the verified candidate's client and
+stream provenance. The ordered plan and saved attempts determine the
+remaining work. Use `--verify-offline` to replay
 evidence with zero TTS and ASR requests. With `--no-cache`, candidate and
 ASR caches are bypassed, while the quota ledger and requested report remain.
 Cancellation preserves already written cache entries and quota reservations.
@@ -501,8 +587,9 @@ write, `--verify-offline` rebuilds from cached evidence and attaches the
 report only when the rebuilt MP3 hash matches the existing bytes. Recovery
 requires the same effective encoder output and available cache entries.
 
-Pass the plan, report, and output to the offline validator before
-accepting an artifact.
+Pass the approved input, report, and output to the offline validator before
+accepting an artifact. For a reference-conditioned result, pass the segment
+plan and provider config.
 
 ```sh
 md2audio verify-report --segment-plan PLAN.json --provider-config providers.toml \
@@ -521,6 +608,23 @@ JSON containing the following bindings on success.
 | `text_sha256` | SHA-256 of the canonical JSON ordered array of `[id, exact_text]` pairs. |
 | `candidate_sha256` | SHA-256 of the canonical JSON ordered selected entries with ID, native WAV SHA-256, text SHA-256 and half-open `start_frame`/`end_frame` boundaries. |
 | `output.sha256` | SHA-256 of the published MP3 bytes. `output` also contains decoded frames and sample rate. |
+
+An Edge report uses `synthesis_mode: "edge-preset"` and replaces
+`plan_file_sha256` with `input_file_sha256`. It also records `voice_map`.
+IDs have the form `turn-000001-split-000001`. Each segment `source`
+binds its speaker, preset voice, locale, language hint, speed, and
+half-open character span in the effective turn. It contains the
+pre-conversion text for that span and hashes of both turn texts.
+`tts.client_version` pins the Edge client. The Edge service model revision
+is unknown. Validate with the same client and conversion tools.
+
+Each Edge candidate has an `edge_boundary` record. Its fields include
+`requested_type`, `observed_types`, `ticks_per_second`, `expected_chars`,
+`reported_chars`, `events`, `status`, and `native_audio_sha256`.
+Events contain `type`, `offset`, `duration`, and `text` in provider order.
+The native digest binds the MP3 from Edge. Candidate `audio_sha256`
+binds the decoded WAV checked by ASR. The Edge output uses the same
+`output` and `candidate_sha256` fields as a segment-plan report.
 
 Canonical JSON here means compact UTF-8 JSON, with sorted object keys and
 Unicode emitted directly. The report includes the per-ID exact text, text

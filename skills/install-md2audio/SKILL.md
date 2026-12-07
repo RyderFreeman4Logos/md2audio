@@ -16,3 +16,8 @@ ffprobe -version
 ```
 
 If the command is absent after installation, use `uv tool dir --bin` to locate the executable and fix the caller's PATH. Read [speech backends](references/backends.md) to choose a voice and run a small authorized smoke test. Installation and help commands do not download models or send text to a speech provider.
+
+Prefer free Edge preset voices for faithful Mandarin reading. Voice cloning
+requires explicit selection. If the user authorizes generated audio uploads
+to a free-only Groq account, use strict Edge verification and validate the
+report before accepting the MP3. [Fidelity policy and verification commands](https://github.com/RyderFreeman4Logos/md2audio/blob/main/README.md#fidelity-first-speech)

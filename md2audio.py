@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import hashlib
+import io
 import json
 import math
 import os
@@ -257,19 +258,29 @@ def synthesize(text: str, voice: str, speed: float, output: Path) -> list[dict]:
     return bounds
 
 
-async def _collect_dialogue_stream(communication: edge_tts.Communicate) -> tuple[bytes, list[dict]]:
+async def _collect_dialogue_stream(
+    communication: edge_tts.Communicate, *, typed: bool = False, max_bytes: int | None = None,
+) -> tuple[bytes, list[dict]]:
     """Collect one Edge stream while allowing its async exceptions to propagate."""
     audio_parts: list[bytes] = []
     boundaries: list[dict] = []
-    async for chunk in communication.stream():
-        if chunk["type"] == "audio":
-            audio_parts.append(chunk["data"])
-        elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
-            boundaries.append({
-                "offset": chunk["offset"],
-                "duration": chunk["duration"],
-                "text": chunk.get("text", ""),
-            })
+    size = 0
+    async with aclosing(communication.stream()) as stream:
+        async for chunk in stream:
+            if chunk["type"] == "audio":
+                size += len(chunk["data"])
+                if max_bytes is not None and size > max_bytes:
+                    raise ValueError("Edge stream exceeds the candidate size limit")
+                audio_parts.append(chunk["data"])
+            elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
+                boundaries.append({
+                    "offset": chunk["offset"],
+                    "duration": chunk["duration"],
+                    "text": chunk.get("text", ""),
+                    **({"type": chunk["type"]} if typed else {}),
+                })
+                if typed and len(boundaries) > 4096:
+                    raise ValueError("Edge stream exceeds the boundary count limit")
     return b"".join(audio_parts), boundaries
 
 
@@ -282,7 +293,7 @@ def synthesize_dialogue_segment(text: str, voice: str, speed: float) -> tuple[by
     ))
 
 
-def _mp3_duration_ticks(audio: bytes) -> int:
+def _mp3_duration_ticks(audio: bytes, *, strict: bool = False) -> int:
     """Estimate MP3 duration from frame headers without requiring ffmpeg."""
     if audio.startswith(b"ID3") and len(audio) >= 10:
         tag_size = sum((byte & 0x7F) << (7 * (3 - index)) for index, byte in enumerate(audio[6:10]))
@@ -299,6 +310,8 @@ def _mp3_duration_ticks(audio: bytes) -> int:
     while position + 4 <= len(audio):
         header = int.from_bytes(audio[position:position + 4], "big")
         if header >> 21 != 0x7FF:
+            if strict:
+                return 0
             position += 1
             continue
         version = (header >> 19) & 0b11
@@ -306,7 +319,12 @@ def _mp3_duration_ticks(audio: bytes) -> int:
         bitrate_index = (header >> 12) & 0b1111
         sample_rate_index = (header >> 10) & 0b11
         padding = (header >> 9) & 0b1
+        if strict and (version != 2 or layer != 1 or bitrate_index != 6 or sample_rate_index != 1
+                       or (header >> 6) & 0b11 != 3):
+            return 0
         if version == 1 or layer != 1 or bitrate_index in (0, 15) or sample_rate_index == 3:
+            if strict:
+                return 0
             position += 1
             continue
         if version == 3:
@@ -320,11 +338,13 @@ def _mp3_duration_ticks(audio: bytes) -> int:
             samples_per_frame = 576
             frame_size = 72 * bitrate * 1_000 // sample_rate + padding
         if frame_size < 4 or position + frame_size > len(audio):
+            if strict:
+                return 0
             position += 1
             continue
         seconds += samples_per_frame / sample_rate
         position += frame_size
-    return round(seconds * _TICKS_PER_SECOND)
+    return round(seconds * _TICKS_PER_SECOND) if not strict or position == len(audio) else 0
 
 
 def _dialogue_segment_duration(boundaries: list[dict], audio: bytes) -> int:
@@ -407,7 +427,7 @@ def _load_cached_dialogue_turn(
 
 
 def _write_cached_dialogue_turn(
-    cache_dir: Path, identity: dict[str, object], audio: bytes, boundaries: list[dict],
+    cache_dir: Path, identity: dict[str, object], audio: bytes, boundaries: list[dict], *, durable: bool = False,
 ) -> None:
     """Store immutable audio, then atomically publish the matching turn manifest."""
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -420,6 +440,9 @@ def _write_cached_dialogue_turn(
     try:
         with os.fdopen(descriptor, "wb") as audio_file:
             audio_file.write(audio)
+            if durable:
+                audio_file.flush()
+                os.fsync(audio_file.fileno())
         temporary.replace(audio_path)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -439,7 +462,16 @@ def _write_cached_dialogue_turn(
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as metadata_file:
             json.dump(metadata, metadata_file, ensure_ascii=False, sort_keys=True)
+            if durable:
+                metadata_file.flush()
+                os.fsync(metadata_file.fileno())
         temporary.replace(metadata_path)
+        if durable:
+            fd = os.open(cache_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
@@ -681,12 +713,12 @@ def _volume_multiplier(value: str) -> str:
     return value
 
 
-def _add_common(p: argparse.ArgumentParser, *, input_optional: bool = False) -> None:
+def _add_common(p: argparse.ArgumentParser, *, input_optional: bool = False, output_required: bool = False) -> None:
     """Register arguments shared by synth and bundle subcommands."""
     p.add_argument("input", type=Path, nargs="?" if input_optional else None,
                    help="Input file (markdown or plain text)")
-    p.add_argument("-o", "--output", type=Path,
-                   help="Output audio file (default: ~/w/<stem>.mp3)")
+    p.add_argument("-o", "--output", type=Path, required=output_required,
+                   help="Output audio file" if output_required else "Output audio file (default: ~/w/<stem>.mp3)")
     g = p.add_argument_group("TTS")
     g.add_argument("--local-tts", action="store_true",
                    help="Use offline TTS; download the model to XDG data on first use (default: Edge)")
@@ -721,27 +753,29 @@ def _add_common(p: argparse.ArgumentParser, *, input_optional: bool = False) -> 
                    help="Synthesize without reading or writing multi-speaker or external speech cache")
 
 
-def _resolve(args, *, preview: bool = False) -> tuple[Path, str]:
+def _resolve(args, *, preview: bool = False, raw: str | None = None) -> tuple[Path, str]:
     """Validate input, resolve output path, read and process text."""
-    if not args.input.exists():
+    if raw is None and not args.input.exists():
         print(f"Error: {args.input} not found", file=sys.stderr)
         sys.exit(1)
     out = args.output or Path.home() / "w" / f"{args.input.stem}.mp3"
     if not preview:
         out.parent.mkdir(parents=True, exist_ok=True)
-    raw = args.input.read_text(encoding="utf-8")
+    if raw is None:
+        raw = args.input.read_text(encoding="utf-8")
     text = raw if args.no_strip else strip_markdown(raw)
     if not preview:
         print(f"Input:  {args.input} ({len(raw)} chars → {len(text)} after processing)")
     return out, text
 
 
-def _resolve_dialogue(args, *, preview: bool = False) -> tuple[Path, list[DialogueTurn]]:
+def _resolve_dialogue(args, *, preview: bool = False, raw: str | None = None) -> tuple[Path, list[DialogueTurn]]:
     """Read, parse, and optionally strip a multi-speaker input document."""
-    if not args.input.exists():
+    if raw is None and not args.input.exists():
         raise ValueError(f"Input file not found: {args.input}")
     out = args.output or Path.home() / "w" / f"{args.input.stem}.mp3"
-    raw = args.input.read_text(encoding="utf-8")
+    if raw is None:
+        raw = args.input.read_text(encoding="utf-8")
     parsed_turns = parse_dialogue(raw)
     turns: list[DialogueTurn] = []
     for turn in parsed_turns:
@@ -815,7 +849,7 @@ def _validate_multi_speaker_args(args, parser: argparse.ArgumentParser) -> None:
         args.speaker_language,
         args.speaker_config,
         args.seed is not None,
-        args.no_cache,
+        args.no_cache and not getattr(args, "verify", False),
     ))
     if not args.multi_speaker:
         if has_dialogue_selector:
@@ -936,6 +970,48 @@ def _external_extras(args, out: Path, bounds: list[dict]) -> None:
         generate_video(out, out.with_suffix(".mp4"), srt)
 
 
+def _cmd_verification(args) -> None:
+    from md2audio_edge import prepare_edge
+    from md2audio_segments import MAX_PLAN_BYTES, load_plan
+    from md2audio_speech import digest_bytes
+    from md2audio_verification import load_verification_config
+    from md2audio_verified_plan import EXIT_CODES, render_verified_plan, validate_report
+
+    try:
+        config = load_verification_config(args.verification_config)
+        if args.segment_plan:
+            plan = load_plan(args.segment_plan, args.provider_config)
+            out = args.output or Path.home() / "w" / f"{args.segment_plan.stem}.mp3"
+        else:
+            with args.input.open("rb") as file:
+                original = file.read(MAX_PLAN_BYTES + 1)
+            if len(original) > MAX_PLAN_BYTES:
+                raise ValueError("Edge verification input exceeds the source file size limit")
+            with io.TextIOWrapper(io.BytesIO(original), encoding="utf-8") as stream:
+                raw = stream.read()
+            if args.multi_speaker:
+                out, turns = _resolve_dialogue(args, preview=True, raw=raw)
+                voices = resolve_config_voice_map([turn.speaker for turn in turns],
+                                                  load_speaker_config(args.speaker_config), None)
+            else:
+                out, text = _resolve(args, preview=True, raw=raw)
+                turns = [DialogueTurn("voice", text)]
+                voices = {"voice": args.voice or DEFAULT_VOICE}
+            plan = prepare_edge(turns, voices, args.speed, digest_bytes(original))
+        if args.command == "verify-report":
+            print(json.dumps(validate_report(plan, out, args.verification_report, config)))
+            return
+        report = render_verified_plan(plan, out, args.verification_report, config,
+                                      use_cache=not args.no_cache, offline=args.verify_offline,
+                                      retries=args.max_verification_retries)
+        print(json.dumps({key: report[key] for key in ("schema", "status", "job_sha256", "reason",
+                                                       "resume_after_unix", "output")}))
+        sys.exit(EXIT_CODES[report["status"]])
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 def _cmd_synth(args) -> None:
     """Synthesize audio, with optional SRT and video."""
     if getattr(args, "provider_config", None) is not None:
@@ -947,19 +1023,6 @@ def _cmd_synth(args) -> None:
                 from md2audio_segments import load_plan, render_plan
                 plan = load_plan(plan_path, args.provider_config)
                 out = args.output or Path.home() / "w" / f"{plan_path.stem}.mp3"
-                if getattr(args, "verify", False):
-                    import json
-                    from md2audio_verification import load_verification_config
-                    from md2audio_verified_plan import EXIT_CODES, render_verified_plan
-
-                    report = render_verified_plan(
-                        plan, out, args.verification_report, load_verification_config(args.verification_config),
-                        use_cache=not args.no_cache, offline=args.verify_offline,
-                        retries=args.max_verification_retries,
-                    )
-                    print(json.dumps({key: report[key] for key in ("schema", "status", "job_sha256", "reason",
-                                                                     "resume_after_unix", "output")}))
-                    sys.exit(EXIT_CODES[report["status"]])
                 bounds = render_plan(plan, out, use_cache=not args.no_cache)
                 _external_extras(args, out, bounds)
                 print(f"Saved:  {out}")
@@ -1154,6 +1217,18 @@ def _add_external(parser) -> None:
     parser.add_argument("--provider", help="Configured external provider for single-voice synthesis")
 
 
+def _validate_verification_input(args, parser) -> None:
+    if args.segment_plan:
+        _validate_external_args(args, parser)
+        return
+    if args.input is None or args.provider_config or args.provider is not None or args.local_tts:
+        parser.error("Verification requires Edge preset input or an explicit reference segment plan")
+    if args.multi_speaker and args.speaker_config is None:
+        parser.error("Verified Edge dialogue requires pinned voices in --speaker-config")
+    _validate_local_tts_args(args, parser)
+    _validate_multi_speaker_args(args, parser)
+
+
 def _external_json(args) -> None:
     import json
     from md2audio_segments import capabilities, load_plan, preview_plan, preview_turns, voice_catalog
@@ -1188,7 +1263,7 @@ def main() -> None:
     sp = sub.add_parser("synth", help="Synthesize audio (default when omitted)")
     _add_common(sp, input_optional=True)
     _add_external(sp)
-    verification = sp.add_argument_group("Segment-plan verification")
+    verification = sp.add_argument_group("Speech verification")
     verification.add_argument("--verify", action="store_true", help="Verify synthesized speech with Groq ASR")
     verification.add_argument("--free-tier-only", action="store_true",
                               help="Require an externally assured free Groq account and local quotas")
@@ -1217,26 +1292,17 @@ def main() -> None:
     vp.add_argument("--json", action="store_true", help="Output JSON (default)")
 
     vr = sub.add_parser("verify-report", help="Validate an ASR-consistent report and MP3 offline")
-    vr.add_argument("--segment-plan", type=Path, required=True)
-    vr.add_argument("--provider-config", type=Path, required=True)
+    _add_common(vr, input_optional=True, output_required=True)
+    _add_external(vr)
     vr.add_argument("--verification-config", type=Path, required=True)
     vr.add_argument("--verification-report", type=Path, required=True)
-    vr.add_argument("-o", "--output", type=Path, required=True)
 
     args = top.parse_args()
     if args.command == "verify-report":
-        import json
-        from md2audio_segments import load_plan
-        from md2audio_verification import load_verification_config
-        from md2audio_verified_plan import validate_report
-
-        try:
-            result = validate_report(load_plan(args.segment_plan, args.provider_config), args.output,
-                                     args.verification_report, load_verification_config(args.verification_config))
-        except (RuntimeError, ValueError, OSError) as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            sys.exit(1)
-        print(json.dumps(result))
+        if args.no_cache:
+            top.error("verify-report does not use the synthesis cache")
+        _validate_verification_input(args, top)
+        _cmd_verification(args)
         return
     if args.command == "plan":
         if args.output is not None:
@@ -1250,16 +1316,19 @@ def main() -> None:
         if args.verify:
             from md2audio_verified_plan import MAX_RETRIES
 
-            if not (args.segment_plan and args.free_tier_only and args.verification_config and args.verification_report):
-                top.error("--verify requires --segment-plan, --free-tier-only, --verification-config and --verification-report")
+            if not (args.free_tier_only and args.verification_config and args.verification_report):
+                top.error("--verify requires --free-tier-only, --verification-config and --verification-report")
             if args.srt or args.video:
-                top.error("Verified segment-plan output does not support --srt or --video")
+                top.error("Verified output does not support --srt or --video")
             if args.verify_offline and args.no_cache:
                 top.error("--verify-offline conflicts with --no-cache")
             if args.max_verification_retries is None:
                 args.max_verification_retries = 2
             if not 0 <= args.max_verification_retries <= MAX_RETRIES:
                 top.error(f"--max-verification-retries must be in 0..{MAX_RETRIES}")
+            _validate_verification_input(args, top)
+            _cmd_verification(args)
+            return
         elif (args.free_tier_only or args.verification_config or args.verification_report or args.verify_offline
               or args.max_verification_retries is not None):
             top.error("Verification options require --verify")
