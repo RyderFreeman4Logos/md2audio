@@ -63,10 +63,15 @@ md2audio bundle input.md
 
 ## Offline TTS on Termux
 
-Add the plain `--local-tts` flag to use free offline TTS:
+Use Edge by default. Local VITS can sound poor and mispronounce words more
+often. With `--local-tts` alone, md2audio warns and exits with status 2 before
+reading input, downloading models or sending text to Edge. Add
+`--force-use-tts-model` only when you explicitly want offline synthesis.
+The confirmation applies to one invocation. Spell out long option names in
+`synth` (also the default command) and `bundle`.
 
 ```bash
-md2audio input.txt --local-tts -o output.mp3
+md2audio input.txt --local-tts --force-use-tts-model -o output.mp3
 ```
 
 On the first local synthesis, md2audio downloads the default Melo Chinese-English
@@ -98,7 +103,7 @@ has one voice. Omit `--voice` to retain speaker 0. Local volume defaults to
 `--volume`, using a nonnegative decimal with at most two decimal places:
 
 ```bash
-md2audio input.txt --local-tts --volume 1.50 -o output.mp3
+md2audio input.txt --local-tts --force-use-tts-model --volume 1.50 -o output.mp3
 ```
 
 For more voices, select the free AISHELL3 model with `--local-model aishell3`.
@@ -108,12 +113,12 @@ Its first use downloads about 32 MB into the same XDG models directory, under
 to Melo's 44.1 kHz output.
 
 ```bash
-md2audio input.txt --local-tts --local-model aishell3 --voice 10 \
+md2audio input.txt --local-tts --force-use-tts-model --local-model aishell3 --voice 10 \
   --volume 2.35 --speed 1.10 --srt -o another-voice.mp3
 ```
 
 Local TTS defaults to all CPUs available to the process (respecting CPU affinity).
-Override with a positive `--threads N`, for example `--local-tts --threads 4`;
+Override with a positive `--threads N`, for example `--threads 4`;
 use `--threads 1` to limit CPU use. Serial stages may not use all cores.
 `--local-model`, `--volume`, and `--threads` require `--local-tts`. Without `--local-tts`,
 synthesis uses Edge. Local synthesis never contacts Edge or falls back to it
