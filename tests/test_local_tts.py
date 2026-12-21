@@ -29,11 +29,38 @@ def test_local_options_default_to_melo_speaker_zero_and_double_volume() -> None:
     assert args.threads is None
 
 
+@pytest.mark.parametrize("command", [[], ["synth"], ["bundle"]])
+@pytest.mark.parametrize("model", [[], ["--local-model", "aishell3"]])
+def test_local_tts_requires_confirmation_before_io(
+    command: list[str], model: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(md2audio, "_resolve", lambda *a: pytest.fail("read input before confirmation"))
+    monkeypatch.setattr(sys, "argv", ["md2audio", *command, "missing.md", "--local-tts", *model])
+    with pytest.raises(SystemExit) as exc:
+        md2audio.main()
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "音质可能非常差，建议使用edge tts，而且tts 模型念错的概率比edge还大" in output.err
+    assert "--force-use-tts-model" in output.err
+
+
+@pytest.mark.parametrize("options", [["--force-use-tts-model"], ["--local-tts", "--force"]])
+def test_confirmation_needs_local_mode_and_full_spelling(
+    options: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(md2audio, "_resolve", lambda *a: pytest.fail("unexpected synthesis"))
+    monkeypatch.setattr(sys, "argv", ["md2audio", "missing.md", *options])
+    with pytest.raises(SystemExit) as exc:
+        md2audio.main()
+    assert exc.value.code == 2
+
+
 @pytest.mark.parametrize("command", ["synth", "bundle"])
 @pytest.mark.parametrize("options,message", [(["--threads", "3"], "requires --local-tts"),
-                                            (["--local-tts", "--threads", "0"], "positive integer"),
-                                            (["--local-tts", "--threads", "-1"], "positive integer"),
-                                            (["--local-tts", "--threads", "1.5"], "invalid int")])
+                                            (["--local-tts", "--force-use-tts-model", "--threads", "0"], "positive integer"),
+                                            (["--local-tts", "--force-use-tts-model", "--threads", "-1"], "positive integer"),
+                                            (["--local-tts", "--force-use-tts-model", "--threads", "1.5"], "invalid int")])
 def test_threads_cli_rejects_invalid_options_before_io(
     command: str, options: list[str], message: str, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -95,7 +122,7 @@ def test_local_cli_routes_offline_with_default_or_selected_gain(
     if threads is not None:
         options += ["--threads", str(threads)]
     monkeypatch.setattr(sys, "argv", ["md2audio", command, str(source), "-o", str(output),
-                                    "--local-tts", *options])
+                                    "--local-tts", "--force-use-tts-model", *options])
     md2audio.main()
 
     assert calls == [("你好", model, "0" if command == "synth" else "7", 1.0,
@@ -106,10 +133,10 @@ def test_local_cli_routes_offline_with_default_or_selected_gain(
 
 
 @pytest.mark.parametrize("options", [["--volume", "1.50"],
-                                    ["--local-tts", "--multi-speaker"],
-                                    ["--local-tts", "--voice", "Yunxi"],
-                                    ["--local-tts", "--speed", "nan"],
-                                    ["--local-tts", "--speed", "0"]])
+                                    ["--local-tts", "--force-use-tts-model", "--multi-speaker"],
+                                    ["--local-tts", "--force-use-tts-model", "--voice", "Yunxi"],
+                                    ["--local-tts", "--force-use-tts-model", "--speed", "nan"],
+                                    ["--local-tts", "--force-use-tts-model", "--speed", "0"]])
 def test_local_cli_rejects_incompatible_selectors_before_input_io(
     options: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -170,7 +197,7 @@ def test_local_native_cli_chunks_utf8_applies_gain_once_and_writes_real_mp3(
     source.write_text(text, encoding="utf-8")
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {2, 4, 6})
     monkeypatch.setattr(sys, "argv", ["md2audio", str(source), "-o", str(output),
-                                    "--local-tts", "--volume", "2.35", "--srt"])
+                                    "--local-tts", "--force-use-tts-model", "--volume", "2.35", "--srt"])
     md2audio.main()
 
     calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
@@ -257,7 +284,7 @@ def test_local_missing_path_runtime_is_prepared_lazily_and_invoked_directly(
     monkeypatch.setenv("TTS_TEST_ENV", str(environment))
     monkeypatch.setenv("LD_LIBRARY_PATH", "/original/library-path")
     monkeypatch.setattr(sys, "argv", ["md2audio", str(source), "-o", str(output),
-                                    "--local-tts", "--volume", "1.0", "--srt"])
+                                    "--local-tts", "--force-use-tts-model", "--volume", "1.0", "--srt"])
     md2audio.main()
     assert calls == ["native", "native"]
     assert len(log.read_text().splitlines()) == 1
@@ -596,7 +623,7 @@ def test_local_paragraph_subtitles_keep_all_text_in_valid_cues(
     output = tmp_path / "paragraphs.mp3"
     text = "第一段。\n\n第二段。\n\n第三段。"
     source.write_text(text, encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["md2audio", str(source), "--local-tts",
+    monkeypatch.setattr(sys, "argv", ["md2audio", str(source), "--local-tts", "--force-use-tts-model",
                                     "-o", str(output), "--srt"])
     md2audio.main()
     cues = re.split(r"\n\s*\n", output.with_suffix(".srt").read_text().strip())

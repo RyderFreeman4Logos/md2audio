@@ -721,7 +721,7 @@ def _add_common(p: argparse.ArgumentParser, *, input_optional: bool = False, out
                    help="Output audio file" if output_required else "Output audio file (default: ~/w/<stem>.mp3)")
     g = p.add_argument_group("TTS")
     g.add_argument("--local-tts", action="store_true",
-                   help="Use offline TTS; download the model to XDG data on first use (default: Edge)")
+                   help="Offline TTS for synth and bundle requires --force-use-tts-model. Edge is recommended.")
     g.add_argument("--local-model", choices=("melo", "aishell3"),
                    help="Local model: melo (default, one voice) or aishell3 (174 voices)")
     g.add_argument("--voice",
@@ -1260,7 +1260,7 @@ def main() -> None:
     )
     sub = top.add_subparsers(dest="command")
 
-    sp = sub.add_parser("synth", help="Synthesize audio (default when omitted)")
+    sp = sub.add_parser("synth", allow_abbrev=False, help="Synthesize audio (default when omitted)")
     _add_common(sp, input_optional=True)
     _add_external(sp)
     verification = sp.add_argument_group("Speech verification")
@@ -1277,8 +1277,11 @@ def main() -> None:
     g.add_argument("--srt", action="store_true", help="Also generate SRT subtitles")
     g.add_argument("--video", action="store_true", help="Also generate MP4 video")
 
-    bp = sub.add_parser("bundle", help="Generate audio + SRT + video in one step")
+    bp = sub.add_parser("bundle", allow_abbrev=False, help="Generate audio + SRT + video in one step")
     _add_common(bp)
+    for parser in (sp, bp):
+        parser.add_argument("--force-use-tts-model", action="store_true",
+                            help="Confirm --local-tts despite poor audio quality and pronunciation risks")
 
     cp = sub.add_parser("capabilities", help="Print supported providers and audio capabilities as JSON")
     cp.add_argument("--json", action="store_true", help="Output JSON (default)")
@@ -1298,6 +1301,14 @@ def main() -> None:
     vr.add_argument("--verification-report", type=Path, required=True)
 
     args = top.parse_args()
+    if args.command in ("synth", "bundle"):
+        if args.local_tts and not args.force_use_tts_model:
+            print("warning: 音质可能非常差，建议使用edge tts，而且tts 模型念错的概率比edge还大。"
+                  "\n如确需使用本地模型，请同时添加 --local-tts 和 --force-use-tts-model。",
+                  file=sys.stderr)
+            sys.exit(2)
+        if args.force_use_tts_model and not args.local_tts:
+            top.error("--force-use-tts-model requires --local-tts")
     if args.command == "verify-report":
         if args.no_cache:
             top.error("verify-report does not use the synthesis cache")

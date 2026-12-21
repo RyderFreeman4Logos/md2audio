@@ -360,7 +360,7 @@ def test_native_failed_acquisition_keeps_original_cli_mp3(tmp_path, monkeypatch)
     monkeypatch.setattr(md2audio_models, "ensure_native", unavailable)
     monkeypatch.setattr(md2audio_models, "ensure_model", lambda name: pytest.fail("Failed runtime downloaded model"))
     monkeypatch.setattr(md2audio.shutil, "which", lambda name: "/available/ffmpeg" if name == "ffmpeg" else None)
-    monkeypatch.setattr(sys, "argv", ["md2audio", str(source), "--local-tts", "-o", str(output)])
+    monkeypatch.setattr(sys, "argv", ["md2audio", str(source), "--local-tts", "--force-use-tts-model", "-o", str(output)])
     with pytest.raises(SystemExit) as exc:
         md2audio.main()
     assert exc.value.code == 1 and output.read_bytes() == b"last good audio"

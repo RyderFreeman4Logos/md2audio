@@ -236,7 +236,7 @@ def test_plain_local_flag_and_model_choice_route_without_manual_path(tmp_path, m
     monkeypatch.setattr(md2audio.shutil, "which", lambda name: "/installed/" + name)
     monkeypatch.setattr(md2audio, "synthesize", lambda *args: pytest.fail("Edge called in local mode"))
     monkeypatch.setattr(md2audio, "generate_video", lambda *args: None)
-    options = ["--local-tts", "--local-model", "aishell3", "--voice", "10", "--volume", "1.50"]
+    options = ["--local-tts", "--force-use-tts-model", "--local-model", "aishell3", "--voice", "10", "--volume", "1.50"]
     args = options + [str(source)] if ordering == "before" else [str(source)] + options
     monkeypatch.setattr(sys, "argv", ["md2audio", command, *args, "-o", str(output)])
     md2audio.main()
@@ -266,8 +266,8 @@ def test_edge_and_help_do_not_import_model_module_or_create_xdg_state(tmp_path, 
     assert data.read_bytes() == b"must stay untouched"
 
 
-@pytest.mark.parametrize("options", [["--local-model", "melo"], ["--local-tts", "--voice", "1"],
-                                    ["--local-tts", "--local-model", "aishell3", "--voice", "174"]])
+@pytest.mark.parametrize("options", [["--local-model", "melo"], ["--local-tts", "--force-use-tts-model", "--voice", "1"],
+                                    ["--local-tts", "--force-use-tts-model", "--local-model", "aishell3", "--voice", "174"]])
 def test_invalid_local_selection_rejected_before_input_or_model_io(monkeypatch, options) -> None:
     monkeypatch.setitem(sys.modules, "md2audio_models", None)
     monkeypatch.setattr(sys, "argv", ["md2audio", "missing.md", *options])
@@ -288,7 +288,7 @@ def test_local_input_and_native_dependencies_validate_before_download(tmp_path, 
         ensure_native=lambda: pytest.fail("Invalid input prepared native runtime"),
     ))
     monkeypatch.setattr(md2audio.shutil, "which", lambda name: None if reason == "dependency" else "/installed/" + name)
-    monkeypatch.setattr(sys, "argv", ["md2audio", str(source), "--local-tts", "-o", str(output)])
+    monkeypatch.setattr(sys, "argv", ["md2audio", str(source), "--local-tts", "--force-use-tts-model", "-o", str(output)])
     with pytest.raises(SystemExit) as exc:
         md2audio.main()
     assert exc.value.code == 1
@@ -412,7 +412,7 @@ def test_model_download_failure_keeps_original_cli_output(tmp_path, monkeypatch)
         ensure_model=unavailable, ensure_native=lambda: "/installed/sherpa", LocalTTSError=RuntimeError,
     ))
     monkeypatch.setattr(md2audio.shutil, "which", lambda name: "/installed/" + name)
-    monkeypatch.setattr(sys, "argv", ["md2audio", "--local-tts", str(source), "-o", str(output)])
+    monkeypatch.setattr(sys, "argv", ["md2audio", "--local-tts", "--force-use-tts-model", str(source), "-o", str(output)])
     with pytest.raises(SystemExit) as exc:
         md2audio.main()
     assert exc.value.code == 1 and output.read_bytes() == b"last good mp3"
