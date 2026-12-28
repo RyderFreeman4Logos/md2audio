@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import sys
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -60,6 +61,26 @@ class _Schedule:
     recovery_turns: int = 0
 
 
+def _read_schedule(path: Path) -> tuple[_Schedule, bool]:
+    """Repair damaged state under the scheduler lock while retaining a usable deadline."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return _Schedule(), False
+    except (ValueError, RecursionError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    deadline = data.get("next_start")
+    turns = data.get("recovery_turns")
+    # Check the range before float conversion: oversized JSON integers can overflow.
+    valid_deadline = type(deadline) in (int, float) and 0 <= deadline <= sys.float_info.max
+    if (valid_deadline and type(turns) is int and 0 <= turns <= _RECOVERY_TURNS
+            and len(data) == 2):
+        return _Schedule(deadline, turns), False
+    return _Schedule(max(time.time() + 5, deadline if valid_deadline else 0), _RECOVERY_TURNS), True
+
+
 class EdgePacer:
     """Coordinate retries and two in-flight turns across CLI processes.
 
@@ -109,12 +130,15 @@ class EdgePacer:
         with (self.root / "lock").open("ab") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             file = self.root / "pacing.json"
-            previous = json.loads(file.read_text()) if file.exists() else {}
-            state = _Schedule(**previous)
+            state, repaired = _read_schedule(file)
+            previous = asdict(state)
             yield state
-            if previous != asdict(state):
+            if repaired or previous != asdict(state):
                 temp = self.root / "pacing.tmp"
-                temp.write_text(json.dumps(asdict(state)))
+                with temp.open("w", encoding="utf-8") as stream:
+                    json.dump(asdict(state), stream, allow_nan=False)
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 temp.replace(file)
 
     def cooldown(self, delay: float) -> None:
@@ -126,7 +150,7 @@ class EdgePacer:
     def recovered(self) -> None:
         """Credit one successful attempt that had both slots reserved."""
         with self._state() as state:
-            state.recovery_turns -= 1
+            state.recovery_turns = max(0, state.recovery_turns - 1)
 
     @contextmanager
     def attempt(self) -> Iterator[bool]:

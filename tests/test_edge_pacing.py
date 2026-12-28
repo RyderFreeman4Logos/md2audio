@@ -312,3 +312,72 @@ sys.exit(1)
     out = tmp_path / "out.mp3"
     subprocess.run([sys.executable, "-B", "-c", program, str(out)], timeout=6, check=True)
     assert not out.exists()
+
+
+@pytest.mark.parametrize("damaged", [
+    b"", b"{", b"\xff", b"42", b"null", b"[]", b"{}",
+    b'{"next_start": null, "recovery_turns": 0}',
+    b'{"next_start": "bad", "recovery_turns": 0}',
+    b'{"next_start": NaN, "recovery_turns": 0}',
+    b'{"next_start": Infinity, "recovery_turns": 0}',
+    b'{"next_start": false, "recovery_turns": 0}',
+    b'{"next_start": 0, "recovery_turns": true}',
+    b'{"next_start": 0, "recovery_turns": "3"}',
+    b'{"next_start": 0, "recovery_turns": -1}',
+    b'{"next_start": 0, "recovery_turns": 4}',
+    b'{"next_start": 0, "recovery_turns": 1, "unexpected": true}',
+])
+def test_corrupt_schedule_resumes_after_one_shared_cooldown(
+    monkeypatch: pytest.MonkeyPatch, damaged: bytes,
+) -> None:
+    pacer = md2audio.EdgePacer()
+    state = pacer.root / "pacing.json"
+    state.write_bytes(damaged)
+    now = 1000.0
+    waits = []
+
+    def advance(delay: float) -> None:
+        nonlocal now
+        if delay:
+            waits.append(delay)
+            assert len(waits) == 1
+            assert json.loads(state.read_text()) == {"next_start": 1005, "recovery_turns": 3}
+            now += delay
+
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(pacer, "pause", advance)
+    with pacer.attempt() as recovering:
+        assert recovering
+    assert waits == [5]
+    assert json.loads(state.read_text()) == {"next_start": 1008, "recovery_turns": 3}
+
+
+def test_repair_preserves_existing_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    pacer = md2audio.EdgePacer()
+    state = pacer.root / "pacing.json"
+    state.write_text('{"next_start": 1700, "recovery_turns": "invalid", "unknown": 42}')
+    monkeypatch.setattr(time, "time", lambda: 1000)
+    with pytest.raises(RuntimeError, match="resume later"), pacer.attempt():
+        pytest.fail("Admitted before upstream cooldown ended")
+    assert json.loads(state.read_text()) == {"next_start": 1700, "recovery_turns": 3}
+
+
+def test_schedule_io_errors_propagate_without_replacing_valid_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pacer = md2audio.EdgePacer()
+    state = pacer.root / "pacing.json"
+    state.mkdir()
+    with pytest.raises(IsADirectoryError):
+        pacer.cooldown(30)
+    state.rmdir()
+    pacer.cooldown(30)
+    saved = state.read_bytes()
+
+    def failure(_: int) -> None:
+        raise OSError("sync failed")
+
+    monkeypatch.setattr("os.fsync", failure)
+    with pytest.raises(OSError, match="sync failed"):
+        pacer.cooldown(60)
+    assert state.read_bytes() == saved
