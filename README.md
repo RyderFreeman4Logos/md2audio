@@ -217,6 +217,45 @@ request, and adds no `ffmpeg` dependency for audio-only output. Subtitle
 boundaries are shifted by the preceding turns' MP3 frame duration. When that
 duration is unavailable, `md2audio` falls back to the final subtitle boundary.
 
+### Opt-in paced dialogue
+
+Ordinary multi-speaker Edge synthesis is serial by default. Set
+`MD2AUDIO_EDGE_CONCURRENCY=2` to allow two simultaneous turns. The only
+accepted values are `1` and `2`. Participating processes sharing the same
+`$XDG_STATE_HOME/md2audio/edge/` (default `~/.local/state/md2audio/edge/`)
+space turn starts and retries by at least 1.5 seconds. This limit applies to
+turns submitted to edge-tts. The library may internally split a long turn
+into several connections. These settings are conservative local choices,
+not a guaranteed service quota.
+
+On a transient failure, including an empty stream or HTTP 429, both workers
+back off for at least five seconds and respect Retry-After. The next three
+successful attempts run one at a time, spaced at least three seconds apart.
+If a wait exceeds five minutes the command fails so it can be resumed later.
+The cache records completed turns immediately, even when an earlier turn is
+still running. Two-worker mode requires durable, readable checkpoints unless
+you explicitly request `--no-cache`. Duplicate turns share the same cache entry. Output audio and
+subtitles always follow input order.
+
+A producer with a pinned voice map can precompute a batch while preparing
+the remaining text. For example, run these commands with matching cache,
+speaker labels, voices, speed and preprocessing.
+
+```bash
+export MD2AUDIO_EDGE_CONCURRENCY=2
+md2audio synth --multi-speaker --speaker-config speakers.toml --no-strip \
+  --edge-prewarm -o batch.mp3 batch.md
+md2audio synth --multi-speaker --speaker-config speakers.toml --no-strip \
+  -o episode.mp3 episode.md
+```
+
+`--edge-prewarm` skips the remote voice-list lookup, accepts unused pinned
+voices and requires a working cache. It contacts Edge for missing audio.
+The batch MP3 can be discarded. Always run the final command against the
+complete document, which rechecks configured voices and cached turns.
+Prewarming excludes automatic voice selection, local or external providers,
+verification, `--no-cache`, `--video` and `--srt`.
+
 ## Verification
 
 For development, run `just install-hooks` after cloning. This selects the tracked
