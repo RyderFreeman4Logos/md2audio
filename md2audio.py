@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 import warnings
-from contextlib import aclosing, nullcontext
+from contextlib import aclosing, closing, nullcontext
 from pathlib import Path
 from typing import BinaryIO
 
@@ -553,7 +553,10 @@ def _synthesize_dialogue_turn_with_retries(
                 if pacer and recovering:
                     pacer.recovered()
                 return audio, boundaries
-        time.sleep(delay)
+        if pacer:
+            pacer.pause(delay)
+        else:
+            time.sleep(delay)
     raise AssertionError("dialogue retry loop exhausted without returning or raising")
 
 
@@ -629,7 +632,8 @@ def synthesize_dialogue(
         label = f"  Turn {index + 1}/{len(turns)}: {turn.speaker} ({voice})"
         guard = (pacer.key(_dialogue_turn_manifest_path(cache, identity).stem)
                  if pacer and cache else nullcontext())
-        with guard:
+        # Notify duplicate waiters before releasing the lock on a failed key.
+        with guard, pacer.stop_on_error() if pacer else nullcontext():
             if cache:
                 hit = _load_cached_dialogue_turn(cache, identity)
                 if hit is not None:
@@ -669,9 +673,9 @@ def synthesize_dialogue(
     cumulative_duration = 0
     all_boundaries: list[dict] = []
     try:
-        with os.fdopen(descriptor, "wb") as combined_audio:
-            total = len(turns)
-            results = ordered_pairs(total, render) if pacer else map(render, range(total))
+        total = len(turns)
+        batch = closing(ordered_pairs(total, render, pacer)) if pacer else nullcontext(map(render, range(total)))
+        with os.fdopen(descriptor, "wb") as combined_audio, batch as results:
             for audio, boundaries in results:
                 combined_audio.write(audio)
                 for boundary in boundaries:

@@ -135,7 +135,7 @@ def test_throttle_is_shared_and_recovers_after_three_serial_turns(
 
     monkeypatch.setattr(md2audio, "synthesize_dialogue_segment", fake)
     monkeypatch.setattr(time, "time", lambda: now)
-    monkeypatch.setattr(time, "sleep", advance)
+    monkeypatch.setattr(md2audio.EdgePacer, "pause", lambda _, delay: advance(delay))
     for i in range(5):
         render(tmp_path / "out.mp3", str(i))
     assert starts == [101.0, 112.0, 117.0, 120.0, 123.0, 126.0, 127.5]
@@ -259,3 +259,56 @@ EdgePacer().cooldown(600)
     with pytest.raises(RuntimeError, match="resume later"):
         render(tmp_path / "out.mp3", "one")
     assert not (tmp_path / "out.mp3").exists()
+
+
+def test_rejected_duplicate_cannot_start_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    class Forbidden(Exception):
+        status = 403
+
+    calls = []
+
+    def denied(*_: object) -> None:
+        calls.append(1)
+        raise Forbidden("Edge refused")
+
+    monkeypatch.setattr(md2audio, "synthesize_dialogue_segment", denied)
+    with pytest.raises(RuntimeError, match="Edge refused"):
+        render(tmp_path / "out.mp3", "same", "same")
+    assert calls == [1]
+
+
+def test_interrupt_cancels_waiters_before_pool_shutdown(tmp_path: Path) -> None:
+    # Simulate Ctrl-C in the main thread with both a pending retry and a
+    # second turn blocked by its cooldown. Bound the subprocess to catch hangs.
+    program = """
+import sys, threading
+from pathlib import Path
+import md2audio, md2audio_pacing
+started = threading.Event()
+
+class Throttled(Exception):
+    status = 429
+    headers = {"Retry-After": "60"}
+
+def throttled(*_):
+    started.set()
+    raise Throttled()
+
+def interrupt(*args, **kwargs):
+    assert started.wait(2)
+    raise KeyboardInterrupt
+
+md2audio.synthesize_dialogue_segment = throttled
+md2audio_pacing.wait = interrupt
+turns = [md2audio.DialogueTurn("Host", text) for text in ("one", "two")]
+try:
+    md2audio.synthesize_dialogue(turns, {"Host": "voice-a"}, 1.0, Path(sys.argv[1]))
+except KeyboardInterrupt:
+    sys.exit(0)
+sys.exit(1)
+"""
+    out = tmp_path / "out.mp3"
+    subprocess.run([sys.executable, "-B", "-c", program, str(out)], timeout=6, check=True)
+    assert not out.exists()

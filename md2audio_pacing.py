@@ -9,6 +9,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from threading import Event
 from typing import BinaryIO, TypeVar
 
 __all__ = ["EdgePacer", "ordered_pairs"]
@@ -17,9 +18,10 @@ _START_INTERVAL = 1.5
 _RECOVERY_TURNS = 3
 
 
-def ordered_pairs(count: int, render: Callable[[int], _T]) -> Iterator[_T]:
+def ordered_pairs(count: int, render: Callable[[int], _T], pacer: "EdgePacer") -> Iterator[_T]:
     """Run two workers and retain at most four results behind a slow turn."""
-    with ThreadPoolExecutor(max_workers=2) as workers:
+    # Signal the other worker before the executor starts waiting for shutdown.
+    with ThreadPoolExecutor(max_workers=2) as workers, pacer.stop_on_error():
         pending = {}
         ready: dict[int, _T] = {}
         submit = emit = 0
@@ -28,6 +30,9 @@ def ordered_pairs(count: int, render: Callable[[int], _T]) -> Iterator[_T]:
                 pending[workers.submit(render, submit)] = submit
                 submit += 1
             completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            # A cancelled waiter can finish before the original failing worker.
+            if pacer.failure is not None:
+                raise pacer.failure
             for future in completed:
                 ready[pending.pop(future)] = future.result()
             while emit in ready:
@@ -67,12 +72,36 @@ class EdgePacer:
         state = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
         self.root = Path(state) / "md2audio" / "edge"
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.failure: BaseException | None = None
+        self._stopped = Event()
+
+    @contextmanager
+    def stop_on_error(self) -> Iterator[None]:
+        """Cancel pending work in this invocation, leaving active turns to checkpoint."""
+        self.pause(0)
+        try:
+            yield
+        except BaseException as error:
+            if not self._stopped.is_set():
+                self.failure = error
+                self._stopped.set()
+            raise
+
+    def pause(self, delay: float) -> None:
+        """Wait for a retry, slot or lock unless this invocation has failed."""
+        if self._stopped.wait(delay):
+            raise RuntimeError("Dialogue synthesis cancelled")
 
     @contextmanager
     def key(self, digest: str) -> Iterator[None]:
         """Serialize identical cache misses with a bounded number of lock files."""
         with (self.root / f"turn-{digest[:2]}").open("ab") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.pause(0.1)
             yield
 
     @contextmanager
@@ -115,5 +144,6 @@ class EdgePacer:
                         delay = 0.1
                 if delay > 300:
                     raise RuntimeError("Edge cooldown exceeds five minutes; resume later")
-                time.sleep(delay)
+                self.pause(delay)
+            self.pause(0)
             yield recovering
