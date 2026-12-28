@@ -14,11 +14,12 @@ import sys
 import tempfile
 import time
 import warnings
-from contextlib import aclosing
+from contextlib import aclosing, closing, nullcontext
 from pathlib import Path
 from typing import BinaryIO
 
 import edge_tts
+
 from md2audio_dialogue import (
     DialogueTurn,
     fetch_voices,
@@ -27,6 +28,7 @@ from md2audio_dialogue import (
     resolve_auto_voice_map,
     resolve_config_voice_map,
 )
+from md2audio_pacing import EdgePacer, ordered_pairs
 
 DEFAULT_VOICE = "zh-CN-YunyangNeural"
 DEFAULT_SPEED = 1.0
@@ -402,7 +404,7 @@ def _load_cached_dialogue_turn(
     """Load one valid cached turn, ignoring incomplete or corrupt cache entries."""
     try:
         metadata = json.loads(_dialogue_turn_manifest_path(cache_dir, identity).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     if not isinstance(metadata, dict):
         return None
@@ -420,6 +422,14 @@ def _load_cached_dialogue_turn(
     try:
         audio = _dialogue_audio_cache_path(cache_dir, audio_sha256).read_bytes()
     except OSError:
+        return None
+    if "verified_edge_request" not in identity and (
+        not audio or not all(
+            type(item.get("offset")) is int and item["offset"] >= 0
+            and type(item.get("duration")) is int and item["duration"] >= 0
+            and isinstance(item.get("text"), str) for item in boundaries
+        )
+    ):
         return None
     if hashlib.sha256(audio).hexdigest() != audio_sha256:
         return None
@@ -507,25 +517,50 @@ def _is_retryable_dialogue_error(error: Exception) -> bool:
 
 
 def _synthesize_dialogue_turn_with_retries(
-    text: str, voice: str, speed: float,
+    text: str, voice: str, speed: float, pacer: EdgePacer | None = None,
 ) -> tuple[bytes, list[dict]]:
-    """Synthesize one turn with bounded exponential backoff for transient errors."""
+    """Retry a turn, sharing each failure with peers before releasing its slot."""
+    from md2audio_speech import _retry_delay
+
     for attempt in range(1, _DIALOGUE_RETRY_ATTEMPTS + 1):
-        try:
-            return synthesize_dialogue_segment(text, voice, speed)
-        except Exception as exc:
-            if not _is_retryable_dialogue_error(exc) or attempt == _DIALOGUE_RETRY_ATTEMPTS:
-                raise
-            delay = min(2 ** (attempt - 1), _DIALOGUE_MAX_RETRY_DELAY_SECONDS)
-            print(
-                f"    transient failure ({exc}); retrying in {delay}s "
-                f"({attempt}/{_DIALOGUE_RETRY_ATTEMPTS})"
-            )
+        with pacer.attempt() if pacer else nullcontext() as recovering:
+            try:
+                audio, boundaries = synthesize_dialogue_segment(text, voice, speed)
+                if not audio:
+                    raise edge_tts.exceptions.NoAudioReceived("Empty Edge audio")
+            except Exception as exc:
+                status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+                if isinstance(status, int) and 400 <= status < 500 and status != 429:
+                    if pacer and status == 403:
+                        pacer.cooldown(30)
+                    raise
+                interrupted = type(exc).__module__ == "edge_tts.exceptions" and type(exc).__name__ in {
+                    "NoAudioReceived", "ConnectionClosedBeforeAudio", "IncompleteAudio",
+                }
+                if not (interrupted or _is_retryable_dialogue_error(exc)):
+                    raise
+                headers = getattr(exc, "headers", None)
+                retry_after = headers.get("Retry-After") if headers else None
+                delay = max(min(2 ** (attempt - 1), _DIALOGUE_MAX_RETRY_DELAY_SECONDS),
+                            _retry_delay(retry_after, 0))
+                if pacer:
+                    pacer.cooldown(max(delay, 5) if math.isfinite(delay) else 300)
+                if attempt == _DIALOGUE_RETRY_ATTEMPTS or delay > 300:
+                    raise
+                print(f"    transient failure ({exc}); retrying in {delay:g}s "
+                      f"({attempt}/{_DIALOGUE_RETRY_ATTEMPTS})")
+            else:
+                if pacer and recovering:
+                    pacer.recovered()
+                return audio, boundaries
+        if pacer:
+            pacer.pause(delay)
+        else:
             time.sleep(delay)
     raise AssertionError("dialogue retry loop exhausted without returning or raising")
 
 
-def _prepare_dialogue_cache_dir(cache_dir: Path) -> Path | None:
+def _prepare_dialogue_cache_dir(cache_dir: Path, required: bool = False) -> Path | None:
     """Return a writable cache directory, or disable caching before any network work."""
     descriptor: int | None = None
     temporary: Path | None = None
@@ -547,6 +582,8 @@ def _prepare_dialogue_cache_dir(cache_dir: Path) -> Path | None:
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
+        if required:
+            raise RuntimeError("Resumable Edge synthesis requires a writable dialogue cache") from exc
         warnings.warn(
             f"Dialogue cache is unavailable at {cache_dir}: {exc}; continuing without cache. "
             "Use --no-cache to silence this warning.",
@@ -565,6 +602,7 @@ def synthesize_dialogue(
     *,
     cache_dir: Path | None = None,
     use_cache: bool = True,
+    require_cache: bool = False,
 ) -> list[dict]:
     """Atomically synthesize, concatenate, and offset a resumable dialogue.
 
@@ -574,9 +612,60 @@ def synthesize_dialogue(
     their text, speaker, voice, and speed unless ``use_cache`` is false.
     """
     output.parent.mkdir(parents=True, exist_ok=True)
+    workers = os.environ.get("MD2AUDIO_EDGE_CONCURRENCY", "1")
+    if workers not in {"1", "2"}:
+        raise RuntimeError("MD2AUDIO_EDGE_CONCURRENCY must be 1 or 2")
+    pacer = EdgePacer() if workers == "2" else None
+    require_cache = require_cache or (pacer is not None and use_cache)
     turn_cache_dir = cache_dir or _dialogue_cache_dir() if use_cache else None
     if turn_cache_dir is not None:
-        turn_cache_dir = _prepare_dialogue_cache_dir(turn_cache_dir)
+        turn_cache_dir = _prepare_dialogue_cache_dir(turn_cache_dir, require_cache)
+    if require_cache and turn_cache_dir is None:
+        raise RuntimeError("Resumable Edge synthesis requires a writable dialogue cache")
+
+    def render(index: int) -> tuple[bytes, list[dict]]:
+        nonlocal turn_cache_dir
+        turn = turns[index]
+        voice = voice_map[turn.speaker]
+        identity = _dialogue_turn_identity(turn, voice, speed)
+        cache = turn_cache_dir
+        label = f"  Turn {index + 1}/{len(turns)}: {turn.speaker} ({voice})"
+        guard = (pacer.key(_dialogue_turn_manifest_path(cache, identity).stem)
+                 if pacer and cache else nullcontext())
+        # Notify duplicate waiters before releasing the lock on a failed key.
+        with guard, pacer.stop_on_error() if pacer else nullcontext():
+            if cache:
+                hit = _load_cached_dialogue_turn(cache, identity)
+                if hit is not None:
+                    print(f"{label} [cache hit]")
+                    return hit
+            print(f"{label} [synthesizing]")
+            try:
+                audio, boundaries = _synthesize_dialogue_turn_with_retries(turn.text, voice, speed, pacer)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Synthesis failed at turn {index + 1} for speaker {turn.speaker!r} "
+                    f"with voice {voice!r}: {exc}"
+                ) from exc
+            if cache:
+                try:
+                    if require_cache:
+                        _write_cached_dialogue_turn(cache, identity, audio, boundaries, durable=True)
+                        if _load_cached_dialogue_turn(cache, identity) != (audio, boundaries):
+                            raise RuntimeError(f"Could not verify checkpoint for turn {index + 1}")
+                    else:
+                        _write_cached_dialogue_turn(cache, identity, audio, boundaries)
+                except OSError as exc:
+                    if require_cache:
+                        raise RuntimeError(f"Could not checkpoint turn {index + 1}: {exc}") from exc
+                    warnings.warn(
+                        f"Could not write dialogue cache at {cache}: {exc}; "
+                        "continuing without cache. Use --no-cache to silence this warning.",
+                        UserWarning, stacklevel=2,
+                    )
+                    turn_cache_dir = None
+            return audio, boundaries
+
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{output.stem}.", suffix=f"{output.suffix}.partial", dir=output.parent,
     )
@@ -584,39 +673,10 @@ def synthesize_dialogue(
     cumulative_duration = 0
     all_boundaries: list[dict] = []
     try:
-        with os.fdopen(descriptor, "wb") as combined_audio:
-            for index, turn in enumerate(turns, 1):
-                voice = voice_map[turn.speaker]
-                identity = _dialogue_turn_identity(turn, voice, speed)
-                cached_turn = (
-                    _load_cached_dialogue_turn(turn_cache_dir, identity)
-                    if turn_cache_dir is not None else None
-                )
-                if cached_turn is not None:
-                    audio, boundaries = cached_turn
-                    print(f"  Turn {index}/{len(turns)}: {turn.speaker} ({voice}) [cache hit]")
-                else:
-                    print(f"  Turn {index}/{len(turns)}: {turn.speaker} ({voice}) [synthesizing]")
-                    try:
-                        audio, boundaries = _synthesize_dialogue_turn_with_retries(
-                            turn.text, voice, speed,
-                        )
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"Synthesis failed at turn {index} for speaker {turn.speaker!r} "
-                            f"with voice {voice!r}: {exc}"
-                        ) from exc
-                    if turn_cache_dir is not None:
-                        try:
-                            _write_cached_dialogue_turn(turn_cache_dir, identity, audio, boundaries)
-                        except OSError as exc:
-                            warnings.warn(
-                                f"Could not write dialogue cache at {turn_cache_dir}: {exc}; "
-                                "continuing without cache. Use --no-cache to silence this warning.",
-                                UserWarning,
-                                stacklevel=2,
-                            )
-                            turn_cache_dir = None
+        total = len(turns)
+        batch = closing(ordered_pairs(total, render, pacer)) if pacer else nullcontext(map(render, range(total)))
+        with os.fdopen(descriptor, "wb") as combined_audio, batch as results:
+            for audio, boundaries in results:
                 combined_audio.write(audio)
                 for boundary in boundaries:
                     shifted = dict(boundary)
@@ -802,6 +862,9 @@ def _resolve_dialogue_voices(args, speakers: list[str]) -> dict[str, str]:
     """Choose dialogue voices from either strict TOML config or Edge metadata."""
     if args.speaker_config:
         config = load_speaker_config(args.speaker_config)
+        if getattr(args, "edge_prewarm", False):
+            pinned = {speaker: config[speaker] for speaker in speakers if speaker in config}
+            return resolve_config_voice_map(speakers, pinned, None)
         try:
             voices = fetch_voices()
         except Exception as exc:
@@ -1041,10 +1104,13 @@ def _cmd_synth(args) -> None:
         print(f"Output: {out}")
         print("Synthesizing dialogue..." + (" (with subtitles)" if srt_out else ""))
         try:
-            bounds = synthesize_dialogue(
-                turns, voice_map, args.speed, out, use_cache=not args.no_cache,
-            )
-        except RuntimeError as exc:
+            if getattr(args, "edge_prewarm", False):
+                bounds = synthesize_dialogue(turns, voice_map, args.speed, out, require_cache=True)
+            else:
+                bounds = synthesize_dialogue(
+                    turns, voice_map, args.speed, out, use_cache=not args.no_cache,
+                )
+        except (RuntimeError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
         print(f"Audio:  {out.stat().st_size / (1024 * 1024):.1f} MB")
@@ -1263,6 +1329,8 @@ def main() -> None:
     sp = sub.add_parser("synth", allow_abbrev=False, help="Synthesize audio (default when omitted)")
     _add_common(sp, input_optional=True)
     _add_external(sp)
+    sp.add_argument("--edge-prewarm", action="store_true",
+                    help="Cache pinned dialogue turns without a voice-list lookup; require durable checkpoints")
     verification = sp.add_argument_group("Speech verification")
     verification.add_argument("--verify", action="store_true", help="Verify synthesized speech with Groq ASR")
     verification.add_argument("--free-tier-only", action="store_true",
@@ -1324,6 +1392,13 @@ def main() -> None:
         return
 
     if args.command == "synth":
+        if args.edge_prewarm and (
+            not (args.multi_speaker and args.speaker_config and args.no_strip and args.output)
+            or args.no_cache or args.local_tts or args.provider_config or args.provider is not None
+            or args.segment_plan or args.verify or args.srt or args.video
+        ):
+            top.error("--edge-prewarm requires cached Edge --multi-speaker --speaker-config "
+                      "--no-strip -o without external, verification or media extras")
         if args.verify:
             from md2audio_verified_plan import MAX_RETRIES
 
