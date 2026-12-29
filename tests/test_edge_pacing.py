@@ -318,6 +318,8 @@ sys.exit(1)
     b"", b"{", b"\xff", b"42", b"null", b"[]", b"{}",
     b'{"next_start": null, "recovery_turns": 0}',
     b'{"next_start": "bad", "recovery_turns": 0}',
+    b'{"next_start": 1e100, "recovery_turns": 0}',
+    b'{"next_start": 1798502458000, "recovery_turns": 0}',
     b'{"next_start": NaN, "recovery_turns": 0}',
     b'{"next_start": Infinity, "recovery_turns": 0}',
     b'{"next_start": false, "recovery_turns": 0}',
@@ -352,14 +354,22 @@ def test_corrupt_schedule_resumes_after_one_shared_cooldown(
     assert json.loads(state.read_text()) == {"next_start": 1008, "recovery_turns": 3}
 
 
-def test_repair_preserves_existing_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("deadline,corrupt", [
+    pytest.param(1700, '"invalid", "unknown": 42', id="unknown-field"),
+    pytest.param(253402300799, "9" * 5000, id="latest-http-date"),
+    pytest.param(1000 + 999_999_999_999, "9" * 5000, id="largest-delta-seconds"),
+])
+def test_repair_preserves_existing_retry_after(
+    monkeypatch: pytest.MonkeyPatch, deadline: int, corrupt: str,
+) -> None:
     pacer = md2audio.EdgePacer()
     state = pacer.root / "pacing.json"
-    state.write_text('{"next_start": 1700, "recovery_turns": "invalid", "unknown": 42}')
+    state.write_text(f'{{"next_start": {deadline}, "recovery_turns": {corrupt}}}')
     monkeypatch.setattr(time, "time", lambda: 1000)
+    monkeypatch.setattr(pacer, "pause", lambda delay: pytest.fail("Lost existing cooldown"))
     with pytest.raises(RuntimeError, match="resume later"), pacer.attempt():
         pytest.fail("Admitted before upstream cooldown ended")
-    assert json.loads(state.read_text()) == {"next_start": 1700, "recovery_turns": 3}
+    assert json.loads(state.read_text()) == {"next_start": deadline, "recovery_turns": 3}
 
 
 def test_schedule_io_errors_propagate_without_replacing_valid_state(

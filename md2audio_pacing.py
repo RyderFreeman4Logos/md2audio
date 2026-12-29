@@ -3,7 +3,6 @@
 import fcntl
 import json
 import os
-import sys
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -64,7 +63,12 @@ class _Schedule:
 def _read_schedule(path: Path) -> tuple[_Schedule, bool]:
     """Repair damaged state under the scheduler lock while retaining a usable deadline."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        # No schedule integer needs more than 13 digits. Invalidate oversize
+        # fields individually so Python's integer limit cannot hide a good deadline.
+        data = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_int=lambda digits: int(digits) if len(digits) <= 13 else None,
+        )
     except FileNotFoundError:
         return _Schedule(), False
     except (ValueError, RecursionError):
@@ -73,12 +77,14 @@ def _read_schedule(path: Path) -> tuple[_Schedule, bool]:
         data = {}
     deadline = data.get("next_start")
     turns = data.get("recovery_turns")
-    # Check the range before float conversion: oversized JSON integers can overflow.
-    valid_deadline = type(deadline) in (int, float) and 0 <= deadline <= sys.float_info.max
+    # _retry_delay accepts at most 12 digits of seconds. That upper bound
+    # also covers any representable HTTP date through the end of year 9999.
+    now = time.time()
+    valid_deadline = type(deadline) in (int, float) and 0 <= deadline <= now + 999_999_999_999
     if (valid_deadline and type(turns) is int and 0 <= turns <= _RECOVERY_TURNS
             and len(data) == 2):
         return _Schedule(deadline, turns), False
-    return _Schedule(max(time.time() + 5, deadline if valid_deadline else 0), _RECOVERY_TURNS), True
+    return _Schedule(max(now + 5, deadline if valid_deadline else 0), _RECOVERY_TURNS), True
 
 
 class EdgePacer:
